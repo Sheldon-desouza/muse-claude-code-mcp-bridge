@@ -1,0 +1,9 @@
+bridge.json
+bridge.json.tmp
+files/
+.env*
+.vercel
+__pycache__/
+*.pyc
+.mcp.json
+.workflow/

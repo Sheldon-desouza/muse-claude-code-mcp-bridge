@@ -1,0 +1,1 @@
+{"mcpServers":{"bridge":{"headers":{"Authorization":"Bearer ${BRIDGE_TOKEN}"},"type":"http","url":"https://YOUR-HOST/mcp"}}}

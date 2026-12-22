@@ -1,0 +1,13 @@
+# Upload only what the function needs, file by file. A local bridge.json,
+# files/, .env, tests or compiled Python must never reach a deployment.
+/*
+!/api
+/api/*
+!/api/index.py
+!/public
+/public/*
+!/public/robots.txt
+!/server.py
+!/vercel.json
+__pycache__
+*.pyc
