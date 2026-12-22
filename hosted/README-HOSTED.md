@@ -21,7 +21,8 @@ they stand.
   checked before the body is read, and a body over 12 MB is refused from its
   Content-Length, unread. Headers have to arrive within 10 seconds and the body
   within 60, in total and not per read. At most 64 connections are served at
-  once, and 8 requests per workspace. That does not stop strangers from taking
+  once, and 8 MCP requests per workspace (key rotation requests are counted
+  separately, see the last items under "Still open"). That does not stop strangers from taking
   all 64, see H-04 below.
 - **B-03, attachments were decoded before their size was checked.** The size
   comes first, and base64 that is not valid is refused.
@@ -136,6 +137,14 @@ limits (below), so that one cannot fill the disk for the others.
   the others wait or are refused.
 - **Content is not encrypted against the host.** Whoever runs the server can
   read all of it.
+- **Key rotation requests are outside the per-workspace request limit.** One
+  workspace can hold its 8 MCP requests plus up to 20 slow `/rotate-token`
+  requests, 28 of the 64 connections. Found in verification, not fixed.
+- **Refused requests still cost processor time.** A request refused with 429
+  costs about 3 ms and is not counted towards the 20 seconds a minute, so one
+  key retrying without pause can keep a processor core busy. The required
+  proxy has to rate limit per key or per address. Found in verification, not
+  fixed.
 
 ### Before outside users
 
@@ -211,8 +220,9 @@ Results have the shape of v0.3.2: an object with a `notice` first.
 What one workspace can keep: 10 agent names, 100 unfinished tasks per
 recipient, 2,000 tasks, 200 artifacts per recipient, 200 MB of files, 500 posts
 per channel, 5,000 routine audit entries, 1,000 policy changes and 1,000
-registration changes. Unfinished tasks are never removed; of the rest the
-oldest go first. Together that is at most about 300 MB of disk
+registration changes. Unfinished tasks addressed to a registered agent name
+are never removed; unfinished tasks for a name that is no longer registered
+can be removed when space is needed. Of the rest the oldest go first. Together that is at most about 300 MB of disk
 per workspace.
 
 ## Run locally
@@ -233,8 +243,9 @@ as the server, and refuse to run if there is no database.
 `reset-limits` is for a workspace that has used up its ten agent names, its
 1,000 policy changes or its 1,000 registration changes. It removes all
 registrations, so the agents have to register again, and counts both kinds of
-change from zero. Policy settings, content and the audit log stay, and the
-reset is in that log. Look at the log first: normal use does not get there.
+change from zero. Policy settings, the audit log and content stay, except that unfinished
+tasks for a name that is not registered again can later be removed when space
+is needed. The reset is in that log. Look at the log first: normal use does not get there.
 
 Over HTTP, with the admin token:
 
