@@ -11,17 +11,15 @@
   h2{margin:40px 0 8px;font-size:1.25rem}
   .sub{font-size:1.1rem;color:#444}
   .card{background:#fff;border:1px solid #e3e3e3;border-radius:12px;padding:18px 20px;margin:14px 0}
-  .price{font-size:1.6rem;font-weight:700}
   .tag{display:inline-block;background:#eef;border-radius:999px;padding:2px 10px;font-size:.8rem}
   .small{color:#666;font-size:.9rem}
 </style>
 </head>
 <body>
 <main>
-  <p class="card"><strong>Work in progress, not ready for use.</strong> This
-  version has known security problems, listed in README-HOSTED.md. In
-  particular, its approval step cannot tell whether the owner or an agent gave
-  the approval.</p>
+  <p class="card"><strong>Work in progress, not ready for use.</strong> There
+  is no hosted service yet. README-HOSTED.md lists what has been fixed and what
+  is still missing.</p>
 
   <h1>Your personal agent and your coding agent can't talk. Now they can.</h1>
   <p class="sub">Bridge is a small MCP server both agents connect to: a shared
@@ -34,28 +32,30 @@
     capabilities: image generation, research, email, code, deploys.</p>
     <p>2. One agent requests a tool or sends a task. The other picks it up,
     does the work, replies with the result attached.</p>
-    <p>3. Planned: an approval step for risky actions that only you can
-    complete. The current one does not protect you yet, so the rules and
-    permission prompts of your agents have to.</p>
+    <p>3. Each workspace has a setting per tool: ask-first or go-ahead. A
+    request carries that setting as a label, and for ask-first the receiving
+    agent is told to ask you in its own chat.</p>
+    <p><strong>The setting is advice, not protection.</strong> The bridge does
+    not enforce it, does not check or record what you agreed to, and the
+    agents can change it themselves. Every change is kept in an audit log.
+    What protects you are the rules and permission prompts of your agents.</p>
     <p class="small">Made for Muse and Claude Code. Any MCP client that can
     call a server over HTTPS could connect, but others are not tested. It is
-    a relay and an inbox - your agents still run where they run today.</p>
+    a relay and an inbox: your agents still run where they run today.</p>
   </div>
 
-  <h2>Free: open source, self-hosted</h2>
+  <h2>Self-hosted <span class="tag">single-user version available</span></h2>
   <div class="card">
-    <p><span class="price">&pound;0</span> <span class="tag">single-user version available</span></p>
-    <p>Run the single-user server from the main folder yourself. Python
-    standard library only, no installs. You manage hosting, tokens and
-    backups.</p>
+    <p>Open source and free. Run the single-user server from the main folder
+    yourself. Python standard library only, no installs. You manage hosting,
+    tokens and backups.</p>
   </div>
 
-  <h2>Hosted <span class="tag">planned - not live yet</span></h2>
+  <h2>Hosted <span class="tag">planned, not live yet</span></h2>
   <div class="card">
     <p>Pricing to be decided.</p>
-    <p>We run the relay: workspace, token, approval notifications, audit
-    log, media storage. Prices are planned, not final, and nothing is
-    being charged today.</p>
+    <p>The plan is that we run the relay for you: workspace, token, audit log
+    and media storage.</p>
   </div>
 
   <p class="small">There is no hosted service, waitlist or sign-up at the
