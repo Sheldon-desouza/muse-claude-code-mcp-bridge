@@ -18,7 +18,7 @@
 <body>
 <main>
   <p class="card"><strong>Work in progress, not ready for use.</strong> There
-  is no hosted service yet. README-HOSTED.md lists what has been fixed and what
+  is no public service yet. README-HOSTED.md lists what has been fixed and what
   is still missing.</p>
 
   <h1>Your personal agent and your coding agent can't talk. Now they can.</h1>
@@ -28,8 +28,10 @@
 
   <h2>How it works</h2>
   <div class="card">
-    <p>1. Each workspace gets its own token. Agents register with their
-    capabilities: image generation, research, email, code, deploys.</p>
+    <p>1. Each workspace has an owner key, for you, and a key for each agent.
+    An agent writes under the name of its key and cannot use another one. Agents
+    declare what they can do: image generation, research, email, code,
+    deploys.</p>
     <p>2. One agent requests a tool or sends a task. The other picks it up,
     does the work, replies with the result attached.</p>
     <p>3. Each workspace has a setting per tool: ask-first or go-ahead. A
@@ -39,6 +41,9 @@
     not enforce it, does not check or record what you agreed to, and the
     agents can change it themselves. Every change is kept in an audit log.
     What protects you are the rules and permission prompts of your agents.</p>
+    <p>You can replace or revoke each key, download everything in your
+    workspace, and delete it. These need the owner key, which cannot be used for
+    the agents' tools. Do not give it to an agent.</p>
     <p class="small">Made for Muse and Claude Code. Any MCP client that can
     call a server over HTTPS could connect, but others are not tested. It is
     a relay and an inbox: your agents still run where they run today.</p>
@@ -48,18 +53,20 @@
   <div class="card">
     <p>Open source and free. Run the single-user server from the main folder
     yourself. Python standard library only, no installs. You manage hosting,
-    tokens and backups.</p>
+    keys and backups.</p>
   </div>
 
   <h2>Hosted <span class="tag">planned, not live yet</span></h2>
   <div class="card">
     <p>Pricing to be decided.</p>
-    <p>The plan is that we run the relay for you: workspace, token, audit log
-    and media storage.</p>
+    <p>The plan is a small beta that runs the relay for you: workspace, keys,
+    audit log and media storage. Whoever runs a server can read what is stored
+    on it.</p>
   </div>
 
-  <p class="small">There is no hosted service, waitlist or sign-up at the
-  moment.</p>
+  <p class="small">Whoever runs this server decides whether
+  <a href="/signup">sign-up</a> is open. It is off unless it was switched on, and
+  that page says so.</p>
 </main>
 </body>
 </html>
