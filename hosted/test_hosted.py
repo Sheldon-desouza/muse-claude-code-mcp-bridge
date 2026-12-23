@@ -7,7 +7,7 @@ Run: python3 -I hosted/test_hosted.py
 Everything goes over HTTP to a server with a temporary database and folder.
 Tests for limits use a second copy of the module with smaller limits.
 """
-import ast, base64, contextlib, email, http.client, http.server, importlib.util, inspect, io, json, os, re, socket
+import ast, base64, collections, contextlib, email, http.client, http.server, importlib.util, inspect, io, json, os, re, socket
 import sqlite3, ssl, stat, subprocess, sys, tempfile, threading, time, unittest, urllib.error, zipfile
 from urllib.parse import urlencode
 
@@ -25,7 +25,7 @@ MISSING = "0123456789abcdef"  # a well-formed id that does not exist
 
 def clean_env(**extra):
     # Without the settings of this machine, a real mail key above all.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("BRIDGE_") and k not in {*MAIL, "PORT", "BETA_WORKSPACE_CAP", "BETA_NEW_PER_DAY", "SIGNUP_MAILS_PER_DAY"}}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BRIDGE_") and k not in {*MAIL, "PORT", "BETA_WORKSPACE_CAP", "BETA_NEW_PER_DAY", "SIGNUP_MAILS_PER_HOUR"}}
     return {**env, **extra}
 
 class Team(str):
@@ -1613,7 +1613,7 @@ class SignupCase(Case):
     """Mail goes to self.b.mails."""
     # A request still counts for a moment after its answer has arrived, so tests
     # that send many in a row need more room than the real limit has.
-    ENV, LIMITS = MAIL, {"SIGNUPS_PER_NETWORK": 1000, "SIGNUPS_PER_NETWORK_DAY": 1000, "SIGNUPS_PER_RANGE": 1000,
+    ENV, LIMITS = MAIL, {"OPEN_PER_NETWORK": 1000, "OPEN_PER_RANGE": 1000, "OPEN_PER_BLOCK": 1000, "MAILS_PER_HOUR": 1000,
                          "MAILS_PER_MAILBOX_NETWORK": 5, "MAILS_PER_DOMAIN": 1000, "NEW_PER_NETWORK": 1000, "NEW_PER_DAY": 1000,
                          "WORKSPACES_PER_DOMAIN": 1000, "MAX_PUBLIC_REQUESTS": 50}
     def setUp(self):
@@ -1760,7 +1760,7 @@ class Signup(SignupCase):
         self.assertIn(b"&lt;script&gt;&#x27;&quot;&amp;", page); self.assertNotIn(b"<script", page); self.assertNotIn(b"<x>", page)
 
     def test_requests_from_one_address_are_limited(self):
-        self.b.m.SIGNUPS_PER_NETWORK = 2
+        self.b.m.OPEN_PER_NETWORK = 2
         ask = lambda n, header=None: self.ask(f"u{n}@example.com", headers=header and {"X-Forwarded-For": header})[0]
         # A header that anybody can write does not count, unless the setting says so.
         self.assertEqual([ask(n, f"192.0.2.{n}") for n in range(3)], [200, 200, 429])
@@ -1775,7 +1775,7 @@ class Signup(SignupCase):
         self.assertEqual(ask(5, "::ffff:198.51.100.1"), 429)
         # Refused requests leave nothing in the tables.
         size = len(self.b.m.LIMITS.recent)
-        self.b.m.SIGNUPS_TOTAL = 1
+        self.b.m.MAILS_PER_HOUR = 1
         self.assertEqual([ask(n, f"203.0.113.{n}") for n in range(20)], [503] * 20)
         self.assertEqual(len(self.b.m.LIMITS.recent), size)
         self.assertNotIn("198.51.100.1", str(self.b.m.LIMITS.recent))
@@ -1783,10 +1783,12 @@ class Signup(SignupCase):
     def test_open_links_are_limited(self):
         self.b.m.MAX_PENDING = 2
         answers = {self.ask(f"u{n}@example.com")[::2] for n in range(4)}
-        self.assertEqual((len(answers), len(self.b.mails), len(self.rows("SELECT * FROM signups"))), (1, 2, 2))
+        # The oldest make room, so that links nobody uses do not close sign-up.
+        self.assertEqual((len(answers), len(self.b.mails), self.rows("SELECT email FROM signups ORDER BY expires")), (1, 4, [("u2@example.com",), ("u3@example.com",)]))
+        self.assertEqual([self.confirm(self.token(n))[0] for n in (0, 3)], [410, 200]); self.ask("u4@example.com")
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn: conn.execute("UPDATE signups SET expires='2000'")
         self.ask("late@example.com")
-        self.assertEqual((len(self.b.mails), self.rows("SELECT email FROM signups")), (3, [("late@example.com",)]))
+        self.assertEqual((len(self.b.mails), self.rows("SELECT email FROM signups")), (6, [("late@example.com",)]))
 
     def test_expired_addresses_go_by_themselves(self):
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn:
@@ -1906,7 +1908,7 @@ class Signup(SignupCase):
 
 class SignupLimits(SignupCase):
     """Security review 3, S3-01, S3-04, S3-07, S3-10: with the limits as they are."""
-    ENV, LIMITS = {**MAIL, "BRIDGE_TRUST_PROXY": "on"}, {"MAX_PUBLIC_REQUESTS": 50}
+    ENV, LIMITS = {**MAIL, "BRIDGE_TRUST_PROXY": "on"}, {"MAX_PUBLIC_REQUESTS": 50, "MAILS_PER_HOUR": 1000}
     def from_(self, ip): return {"X-Forwarded-For": ip}
     def join(self, email, ip, name="Mine"):
         """Status of the confirmation, or None without a message."""
@@ -1935,13 +1937,39 @@ class SignupLimits(SignupCase):
 
     def test_requests_are_counted_by_network_and_range(self):
         ask = lambda n, ip: self.ask(f"u{n}@d{n}.example", self.from_(ip))[0]
-        self.assertEqual([ask(n, f"2001:db8:0:{n:x}::1") for n in range(6)], [200] * 5 + [429])
-        self.b.m.LIMITS.recent.pop(("sign-up", self.b.m.private("2001:db8::/56")))  # an hour later
-        self.assertEqual([ask(n, "2001:db8::1") for n in range(6)], [200] * 5 + [429])
-        self.b.m.LIMITS.recent.pop(("sign-up", self.b.m.private("2001:db8::/56")))
+        self.assertEqual([ask(n, f"2001:db8:0:{n:x}::1") for n in range(5)], [200] * 3 + [429] * 2)
         self.assertIn(b"tomorrow", self.ask("x@x.example", self.from_("2001:db8::1"))[2])
-        self.assertEqual([ask(n, f"2001:db8:0:{n}00::1") for n in range(1, 12)], [200] * 10 + [429])  # the /48
-        self.assertEqual([ask(n, f"192.0.2.{n}") for n in range(21)], [200] * 20 + [429])            # the /24
+        self.assertEqual([ask(n, f"2001:db8:0:{n}00::1") for n in range(1, 5)], [200] * 3 + [429])  # the /48
+        self.assertEqual([ask(n, f"2001:db8:{n:x}::1") for n in range(1, 16)], [200] * 14 + [429])  # the /32
+        self.assertEqual([ask(n, f"192.0.2.{n}") for n in range(7)], [200] * 6 + [429])             # the /24
+        self.assertEqual([ask(n, f"192.0.{n + 3}.1") for n in range(15)], [200] * 14 + [429])       # the /16
+
+    def test_a_flood_of_forms(self):
+        """S4-04: 80 forms from 16 addresses closed sign-up for a day."""
+        m = self.b.m; m.MAILS_PER_HOUR = 10; random = iter(range(1000)); got = collections.Counter()
+        def flood():
+            for n in range(80): got[self.ask(f"r{next(random)}@gmail.com", self.from_(f"203.{n % 4}.113.{n % 16}"))[0]] += 1
+        flood(); self.assertEqual((got[200], len(self.b.mails)), (5, 5))
+        self.assertEqual(self.join("honest@example.org", "198.51.100.7"), 200)  # sign-up stays open to others
+        self.assertEqual(self.b.http("GET", "/signup", headers=self.from_("198.51.100.7"))[0], 200)
+        # Later on they get nothing more out of the same networks than the limit of a day.
+        for _ in range(8): m.LIMITS.recent.pop("sign-up mails", None); flood()
+        self.assertEqual(got[200], 4 * m.OPEN_PER_RANGE)
+        # Many more networks can close it, until the hour is over, and the page says so.
+        for n in range(20): last = self.ask(f"s{n}@gmail.com", self.from_(f"100.{128 + n}.1.1".replace("100.", "99.")))
+        self.assertEqual(last[0], 503); self.assertIn(b"in an hour", last[2]); self.assertIn("ALERT: the sign-up messages of this hour", " ".join(self.b.logged))
+        m.LIMITS.recent.pop("sign-up mails"); self.assertEqual(self.join("next@example.net", "198.18.0.7"), 200)
+
+    def test_what_is_confirmed_is_given_back(self):
+        m, near = self.b.m, self.from_("192.0.2.1"); open_ = lambda: [m.LIMITS.count(("open", size, m.private(net))) for size, net in enumerate(("192.0.2.1/32", "192.0.2.0/24", "192.0.0.0/16"))]
+        domain = "mail-domain", m.private("example.com")
+        self.ask("a@example.com", near); self.ask("b@example.com", near); self.assertEqual((open_(), m.LIMITS.count(domain)), ([2, 2, 2], 2))
+        self.assertEqual(self.confirm("x" * 43, headers=near)[0], 410); self.assertEqual(open_(), [2, 2, 2])
+        self.assertEqual(self.confirm(self.token(), headers=near)[0], 200); self.assertEqual((open_(), m.LIMITS.count(domain)), ([1, 1, 1], 1))
+        self.assertEqual(self.confirm(self.token(), headers=near)[0], 410); self.assertEqual(open_(), [1, 1, 1])
+        # A request without a message does not count for the hour.
+        used = m.LIMITS.count("sign-up mails"); self.assertEqual(used, 2)
+        m.MAILS_PER_DOMAIN = 0; self.ask("c@example.com", near); self.assertEqual((len(self.b.mails), m.LIMITS.count("sign-up mails")), (2, used))
 
     def test_workspaces_per_domain_network_and_day(self):
         self.assertEqual([self.join(f"u{n}@m{n}.example.com", f"192.0.{n}.1") for n in range(4)], [200] * 3 + [None])
@@ -1973,9 +2001,6 @@ class SignupLimits(SignupCase):
     def test_messages_per_domain_and_day(self):
         for n in range(12): self.ask(f"u{n}@example.com", self.from_(f"192.0.{n}.1"))
         self.assertEqual(len(self.b.mails), 10)
-        self.b.m.MAILS_PER_DAY = 12
-        for n in range(4): self.ask(f"u{n}@d{n}.example", self.from_(f"198.51.{n}.1"))
-        self.assertEqual(len(self.b.mails), 12); self.assertIn("ALERT: all messages of the day", " ".join(self.b.logged))
 
     def test_a_mail_service_that_refuses_is_left_alone(self):
         tried = []
@@ -1990,6 +2015,44 @@ class SignupLimits(SignupCase):
         self.assertIn(b"busy", self.ask("u6@d6.example", self.from_("192.0.6.1"))[2]); self.assertEqual(len(tried), 5)
         self.b.m.Mail.paused = 0; self.b.m.SENDER = broken(429)
         self.ask("u7@d7.example", self.from_("192.0.7.1")); self.assertTrue(self.b.m.mail_paused())
+
+    def told(self, n):
+        until = time.monotonic() + 5
+        while len(self.b.mails) < n and time.monotonic() < until: time.sleep(0.01)
+        time.sleep(0.05); return self.b.mails
+
+    def test_others_cannot_use_up_the_warnings(self):
+        """S4-06."""
+        m, victim = self.b.m, self.b.workspace("Victim"); others = [self.b.workspace(f"w{n}") for n in range(12)]
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn: conn.execute("UPDATE workspaces SET email=name || '@example.com'")
+        for w in others:
+            key = w["owner_key"]
+            for _ in range(4): key = json.loads(self.b.http("POST", "/rotate-token", key, b"")[2])["owner_key"]
+        self.assertEqual(len(self.told(36)), 36)
+        for n in range(30): self.ask(f"r{n}@gmail.com", self.from_(f"99.{n}.1.1"))
+        self.b.mails.clear(); self.b.http("POST", "/rotate-token", victim["owner_key"], b"")
+        self.assertEqual([x[:2] for x in self.told(1)], [("Victim@example.com", "The owner key of your bridge workspace was replaced")])
+        self.assertEqual((sum(m.NOTICES.values()), set(m.NOTICES)), (12, set(m.NOTICE_MAILS))); self.assertGreater(m.MAX_NOTICES, (m.WORKSPACE_CAP + m.NEW_PER_DAY) * 12)
+
+    def test_warnings_are_sent_later_if_need_be(self):
+        """S4-06: when the mail service is paused or refuses."""
+        m, send = self.b.m, self.b.m.SENDER
+        def refuse(code):
+            def sender(*mail): raise urllib.error.HTTPError("https://x", code, "no", {}, None)
+            return sender
+        def notice(): m.send_notice("key-blocked", "o@example.com", {"agent": "muse", "minutes": 15})
+        m.SENDER = refuse(429); notice(); self.assertTrue(m.mail_paused()); notice(); self.assertEqual(len(m.Mail.kept), 2)
+        m.SENDER = send; m.send_kept(); self.assertEqual((self.b.mails, len(m.Mail.kept)), ([], 2))  # the pause goes on
+        m.Mail.paused = 0; m.send_kept(); self.assertEqual((len(self.b.mails), len(m.Mail.kept)), (2, 0))
+        m.SENDER = refuse(422); notice(); self.assertEqual(len(m.Mail.kept), 0)  # never going to work
+        m.SENDER = refuse(500); notice(); [kept] = m.Mail.kept; m.send_kept(); self.assertEqual(m.Mail.kept[0], kept)  # the day does not begin again
+        m.Mail.kept[0] = (time.monotonic() - 1, *kept[1:]); m.SENDER = send; m.send_kept(); self.assertEqual((len(self.b.mails), len(m.Mail.kept)), (2, 0))
+
+    def test_sign_up_can_be_closed(self):
+        self.ask("a@example.com", self.from_("192.0.2.1")); token = self.token(); self.b.m.SIGNUP_SWITCH = "off"
+        self.assertEqual((self.b.http("GET", "/signup")[0], self.post("/signup", email="b@example.com", agree="test-1")[0], self.confirm(token)[0]), (503, 503, 503))
+        self.b.m.sweep_signups(); self.assertEqual(self.rows("SELECT * FROM signups"), []); self.assertTrue(self.b.m.mail_on())
+        self.b.m.SIGNUP_SWITCH = "maybe"; self.assertIn("BRIDGE_SIGNUP", self.b.m.config_error())
 
     def test_the_owner_is_told(self):
         """S3-10."""
@@ -2297,7 +2360,7 @@ class BlockedAddresses(BlockCase):
     def test_sign_up_limits(self):
         self.b.m.BLOCK_BAD_REQUESTS = 20
         ask = lambda n, email="a@example.com": self.at(self.BAD_IP, "POST", "/signup", None, urlencode({"email": email, "agree": "test-1"}).encode())
-        self.assertEqual([ask(n)[0] for n in range(5)], [200] * 5)
+        self.assertEqual([ask(n)[0] for n in range(3)], [200] * 3)
         self.assertEqual([ask(n, "no address")[0] for n in range(30)], [400] * 30)  # a typing error is no attack
         self.assertEqual(self.blocks(), [])
         self.assertEqual([self.wait(ask(n)) for n in range(20)], [(429, 0)] * 20)
@@ -2655,6 +2718,15 @@ class BlockedKeys(BlockCase):
         self.assertEqual(self.strikes(), [(self.other.id, "muse", 1)])
         self.b.m.LIMITS.recent.clear(); self.assertEqual(self.b.http("POST", "/mcp", self.other.agents["claude-code"], {"id": 1, "method": "ping"})[0], 200)
 
+    def test_an_agent_is_not_blamed_for_the_others(self):
+        """S4-05 (b): one agent uses up the minute, another goes on polling."""
+        self.b.m.RATE_LIMIT, self.b.m.BLOCK_MISSES = 40, 20; self.b.m.LIMITS.recent.clear(); mate = self.other.agents["claude-code"]
+        get = lambda key: self.b.http("POST", "/mcp", key, {"id": 1, "method": "ping"})
+        self.assertEqual([get(self.key)[0] for _ in range(40)], [200] * 40)
+        self.assertEqual([self.wait(get(mate)) for _ in range(39)], [(429, 0)] * 39); self.assertEqual(self.strikes(), [])
+        for _ in range(20): get(self.key)
+        self.assertEqual(self.strikes(), [(self.other.id, "muse", 1)])
+
     def test_the_owner_key_is_not_blocked_and_can_replace_the_other(self):
         self.b.m.OWNER_RATE, self.b.m.BLOCK_MISSES = 5, 20
         for _ in range(60): self.b.http("GET", "/owner/agents", self.other.owner)
@@ -2851,9 +2923,22 @@ class Memory(Case):
     def test_bytes_per_day(self):
         """S3-11."""
         art = self.artifact(content_base64=b64(b"x" * 50_000))
-        self.b.m.MAX_SENT = self.b.m.LIMITS.sent(self.a.id) + 90_000
-        codes = [self.b.http("GET", f"/files/{art['id']}", self.a)[0] for _ in range(4)]
-        self.assertEqual(codes, [200, 200, 429, 429]); self.send(self.other)
+        m, mate = self.b.m, self.a.agents["claude-code"]; m.LIMITS.traffic.clear(); m.MAX_SENT, m.MAX_SENT_KEY, m.MAX_SENT_EVER = 180_000, 90_000, 400_000
+        def get(key, n=4): return [self.b.http("GET", f"/files/{art['id']}", key)[0] for _ in range(n)]
+        self.assertEqual(get(self.a), [200, 200, 429, 429]); self.send(self.other)
+        # S4-05: the others go on, and the owner sees which key it was.
+        self.assertEqual(get(mate, 1), [200])
+        seen = lambda: self.b.owner(self.a.owner, "/owner/agents", method="GET")[1]
+        self.assertEqual(({x["name"]: x["downloaded_today_megabytes"] for x in seen()["agents"]}, seen()["downloads_today"]),
+                         ({"claude-code": 0.1, "muse": 0.1}, {"megabytes": 0.1, "limit": 0.2, "limit_for_one_key": 0.1}))
+        helper = self.b.owner(self.a.owner, "/owner/agents", "helper")[1]["key"]
+        self.assertEqual((get(mate, 2), get(helper, 1)), ([200, 429], [429]))  # both together used up the share of the workspace
+        muse = self.b.owner(self.a.owner, "/owner/agents/replace", "muse")[1]["key"]
+        self.assertEqual((get(helper, 1), get(muse, 1)), ([200], [200]))  # what the old key took is given back
+        self.assertEqual(self.b.owner(self.a.owner, "/owner/agents/revoke", "claude-code")[0], 200); self.assertEqual(get(helper, 1), [200])
+        # But not without end.
+        for _ in range(3): muse = self.b.owner(self.a.owner, "/owner/agents/replace", "muse")[1]["key"]; last = get(muse, 2)
+        self.assertEqual(last, [429, 429])
         self.assertEqual(self.b.http("GET", "/owner/export", self.a.owner)[0], 200)  # the owner can still leave
 
     def test_artifacts_of_all_names_share_one_limit(self):

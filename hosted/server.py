@@ -138,6 +138,8 @@ TRUST_PROXY = os.environ.get("BRIDGE_TRUST_PROXY", "").strip() or "off"
 PRIVACY_URL = os.environ.get("PRIVACY_URL", "").strip()
 TERMS_URL = os.environ.get("TERMS_URL", "").strip()
 TERMS_VERSION = os.environ.get("TERMS_VERSION", "").strip()
+# off: closes sign-up at once, without touching anything else.
+SIGNUP_SWITCH = os.environ.get("BRIDGE_SIGNUP", "").strip() or "on"
 SERVE_DRAFTS = os.environ.get("BRIDGE_SERVE_DRAFT_TERMS", "").strip() or "off"
 DRAFTS = {"/privacy": "PRIVACY-DRAFT.md", "/terms": "TERMS-DRAFT.md"}
 
@@ -145,25 +147,31 @@ HOUR, DAY = 3600, 86_400
 CONFIRM_SECONDS = HOUR         # how long an emailed link works
 # Requests on the form. A network is one IPv4 address or an IPv6 /56, a range is
 # an IPv4 /24 or an IPv6 /48, see H.networks.
-SIGNUPS_PER_NETWORK = 5        # per hour
-SIGNUPS_PER_NETWORK_DAY = 10
-SIGNUPS_PER_RANGE = 20         # per day
-SIGNUPS_TOTAL = 60             # per hour, all together
+# Forms per day whose link was not used (yet), from one customer's network, from
+# the range around it and from the block around that, see networks_of. One that is
+# confirmed is given back, so people who mean it are not held up by each other.
+OPEN_PER_NETWORK, OPEN_PER_RANGE, OPEN_PER_BLOCK = 3, 6, 20
+# Messages of sign-up per hour, all together. By the hour and not by the day, so
+# that a flood of forms closes sign-up for an hour at a time and only while it
+# lasts. A block that asked in the last day only gets half of them, so that a few
+# networks cannot take all of them from everybody else.
+MAILS_PER_HOUR = number("SIGNUP_MAILS_PER_HOUR", 10)
 # Messages per day. A mailbox is an address without its variants, see mailbox_of.
 MAILS_PER_MAILBOX = 5
 MAILS_PER_MAILBOX_NETWORK = 2  # of these, asked for from one network
 MAILS_PER_DOMAIN = 10          # not for LARGE_PROVIDERS
-MAILS_PER_DAY = number("SIGNUP_MAILS_PER_DAY", 80)  # sign-up messages, all together
-NOTICES_PER_WORKSPACE = 3      # of each kind, see NOTICE_MAILS
-NOTICES_PER_DAY = 20           # of each kind, all together
+# Messages to an owner per day, by kind, see NOTICE_MAILS. Each workspace has its
+# own, and nothing that others do takes any of them away. Adding up to 12, they
+# bound what all workspaces together can cause.
+NOTICES = {"/rotate-token": 3, "/owner/export": 3, "/owner/delete": 1, "key-blocked": 3, "suspended": 2}
 MAIL_FAILURES = 5              # in a row, then sign-up stops for an hour
 # New workspaces by sign-up.
 NEW_PER_DAY = number("BETA_NEW_PER_DAY", 10)        # all together
 NEW_PER_NETWORK = 3            # per day
 WORKSPACES_PER_DOMAIN = 3      # at any time, not for LARGE_PROVIDERS
-MAX_PENDING = 100              # links that wait for confirmation
+MAX_PENDING = 50               # links that wait for confirmation; a further one takes the place of the oldest
 MAX_WAITING = 20               # sign-ups that wait for the mail thread
-MAX_NOTICES = 20               # messages to owners that can wait as well
+MAX_NOTICES = 1000             # messages to owners that can wait as well, more than NOTICES allows for a full server
 MAIL_SECONDS = 10
 PRUNE_SECONDS = 600            # expired links and their addresses go at least this often, see housekeeping
 
@@ -205,6 +213,8 @@ CACHE_KB = 1000                # for each connection to the database
 # the whole server: see Limits.room and the memory table in deploy/README-DEPLOY.md.
 MAX_WORKING = 3                # tool calls worked on at the same time, of these one over SMALL_BODY
 MAX_SENT = 1_000_000_000       # bytes per day and workspace, answers and files, without exports
+MAX_SENT_KEY = MAX_SENT // 2   # of these, with one key: one agent cannot use up what the others need
+MAX_SENT_EVER = 3 * MAX_SENT   # per day, with the keys that were replaced or revoked, whose share is given back
 # Of these requests, one per workspace is worked on, the others wait for it.
 TURN_SECONDS = 30              # longest wait
 CPU_SECONDS = 20               # processor time per minute and workspace
@@ -314,7 +324,7 @@ def config_error():
     if HTTP_ROTATION not in ("on", "off"): return "BRIDGE_HTTP_ROTATION must be on or off"
     if TRUST_PROXY not in ("on", "off"): return "BRIDGE_TRUST_PROXY must be on or off"
     if WORKSPACE_CAP < 0: return "BETA_WORKSPACE_CAP must be a whole number from 0 to 999999"
-    for name, value, least, most in (("BETA_NEW_PER_DAY", NEW_PER_DAY, 0, 999_999), ("SIGNUP_MAILS_PER_DAY", MAILS_PER_DAY, 0, 999_999),
+    for name, value, least, most in (("BETA_NEW_PER_DAY", NEW_PER_DAY, 0, 999_999), ("SIGNUP_MAILS_PER_HOUR", MAILS_PER_HOUR, 0, 999_999),
                                      ("BRIDGE_ARTIFACT_MB", ARTIFACT_MB, 10, 10_000), ("BRIDGE_BACKUP_DAYS", BACKUP_DAYS, 1, JOURNAL_DAYS - 10),
                                      ("BRIDGE_BLOCK_WINDOW_MINUTES", BLOCK_WINDOW, 1, 1440), ("BRIDGE_BLOCK_GUESSES", BLOCK_GUESSES, 5, 999_999),
                                      ("BRIDGE_BLOCK_BAD_REQUESTS", BLOCK_BAD_REQUESTS, 20, 999_999), ("BRIDGE_BLOCK_PROBES", BLOCK_PROBES, 3, 999_999),
@@ -323,6 +333,7 @@ def config_error():
     if not (BLOCK_STEPS and 1 <= BLOCK_STEPS[0] <= BLOCK_STEPS[1] <= BLOCK_STEPS[2] <= 1440):
         return "BRIDGE_BLOCK_STEPS must be three whole numbers of minutes from 1 to 1440, none smaller than the one before, as in 15,60,1440"
     if BLOCK_ALLOW is None: return "BRIDGE_BLOCK_ALLOW must be a list of addresses or networks, with commas between them"
+    if SIGNUP_SWITCH not in ("on", "off"): return "BRIDGE_SIGNUP must be on or off"
     if SERVE_DRAFTS not in ("on", "off"): return "BRIDGE_SERVE_DRAFT_TERMS must be on or off"
     if SERVE_DRAFTS == "on":
         if PRIVACY_URL or TERMS_URL or TERMS_VERSION: return "BRIDGE_SERVE_DRAFT_TERMS is on: PRIVACY_URL, TERMS_URL and TERMS_VERSION must be empty"
@@ -355,7 +366,7 @@ def agreement():
     return (PRIVACY_URL, TERMS_URL, TERMS_VERSION) if PRIVACY_URL and TERMS_URL and TERMS_VERSION else None
 
 def mail_on(): return bool(RESEND_API_KEY and SIGNUP_FROM and PUBLIC_URL)
-def signup_on(): return mail_on() and bool(agreement())
+def signup_on(): return SIGNUP_SWITCH == "on" and mail_on() and bool(agreement())
 
 
 # --------------------------------------------------------------- approval
@@ -964,10 +975,14 @@ def workspace_overview(key):
         w = Workspace(conn, key.ws, key, "overview")
         w.begin(False)
         row = conn.execute("SELECT name, created FROM workspaces WHERE id=?", (key.ws,)).fetchone()
-        made = {r["agent"]: r for r in w.sql("SELECT agent, created, blocked FROM keys WHERE workspace_id=:ws")}
+        made = {r["agent"]: r for r in w.sql("SELECT agent, created, blocked, hash FROM keys WHERE workspace_id=:ws")}
+        total, by = LIMITS.usage(key.ws)
+        size = lambda n: round(n / 1e6, 1)
         return {"workspace_id": key.ws, "name": row["name"], "created": row["created"], "owner_key_created": made[""]["created"],
                 "suspended": w.suspension(),
-                "agents": [{**x, "key_created": made[x["name"]]["created"], "blocked_until": blocked_until(made[x["name"]]["blocked"])}
+                "downloads_today": {"megabytes": size(total), "limit": size(MAX_SENT), "limit_for_one_key": size(MAX_SENT_KEY)},
+                "agents": [{**x, "key_created": made[x["name"]]["created"], "blocked_until": blocked_until(made[x["name"]]["blocked"]),
+                            "downloaded_today_megabytes": size(by.get(made[x["name"]]["hash"], 0))}
                            for x in w.agents()]}
     finally: conn.close()
 
@@ -1008,6 +1023,7 @@ def change_agent_key(key, action, name):
         elif action == "revoke": commit_withdrawal(conn, "revoke", w.ws, old=old)
         else: commit_withdrawal(conn, "replace", w.ws, old=old, new=hashed)
     finally: conn.close()
+    if action != "create": LIMITS.withdrawn(key.ws, old)
     return out
 
 def reset_limits(ws):
@@ -1944,16 +1960,18 @@ def sweep_signups():
     finally: conn.close()
 
 class Mail:
-    """What the mail thread knows about the mail service."""
-    failures, paused = 0, 0.0
+    """What the mail thread knows about the mail service, and the messages to
+    owners that it did not take: (until, kind, address, named), in memory only."""
+    failures, paused, kept = 0, 0.0, deque(maxlen=MAX_NOTICES)
 
 def mail_paused(): return time.monotonic() < Mail.paused
 
 def deliver(to, subject, body, token="", **named):
-    """True if the mail service took the message. Stops for an hour when it says
+    """True if the mail service took the message, None if it never will, False if
+    it may do so later. Stops for an hour when it says
     that there were too many, or keeps failing: to go on would harm the sender
     address, and nobody would get a message anyway."""
-    if mail_paused(): return log("message not sent: paused")
+    if mail_paused(): log("message not sent: paused"); return False
     try: SENDER(to, subject, body.format(url=PUBLIC_URL, token=token, days=BACKUP_DAYS, **named))
     except Exception as e:
         code = getattr(e, "code", "")
@@ -1963,36 +1981,54 @@ def deliver(to, subject, body, token="", **named):
         if code == 429 or Mail.failures >= MAIL_FAILURES:
             Mail.failures, Mail.paused = 0, time.monotonic() + HOUR
             log("ALERT: the mail service refuses messages; sign-up and notices stop for an hour")
-        return False
+        return None if code in (400, 422) else False
     Mail.failures = 0
     return True
 
-def begin_signup(email, network):
-    """In the mail thread. Problems go to the log, without the address. network
-    is where the request came from, see private."""
+def begin_signup(email, networks):
+    """In the mail thread. Problems go to the log, without the address. networks
+    is what the request was counted under, see H._signup."""
+    try: why = ask_to_confirm(email, networks)
+    except Exception: LIMITS.give_back("sign-up mails"); raise
+    if why: LIMITS.give_back("sign-up mails"); log("sign-up:", why)  # no message went out for this one
+
+def ask_to_confirm(email, networks):
+    """Why there is no message, or None."""
     mailbox = mailbox_of(email)
     one, group = private(mailbox), mail_group(mailbox)
-    full = LIMITS.take_all((
-        (("mail", one, network), MAILS_PER_MAILBOX_NETWORK, DAY), (("mail", one), MAILS_PER_MAILBOX, DAY),
-        (("mail-domain", private(group)), MAILS_PER_DOMAIN if group else sys.maxsize, DAY), ("mails", MAILS_PER_DAY, DAY)))
+    domain = "mail-domain", private(group)
+    full = LIMITS.take_all(((("mail", one, networks[0]), MAILS_PER_MAILBOX_NETWORK, DAY), (("mail", one), MAILS_PER_MAILBOX, DAY),
+                            (domain, MAILS_PER_DOMAIN if group else sys.maxsize, DAY)))
     if full is not None:
-        return log("sign-up:", ("too many messages to one address from one network", "too many messages to one address",
-                                "too many messages to one mail domain", "ALERT: all messages of the day are used up")[full])
+        return ("too many messages to one address from one network", "too many messages to one address", "too many messages to one mail domain")[full]
     token = secrets.token_urlsafe(32)
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         known = conn.execute("SELECT 1 FROM workspaces WHERE mailbox=?", (mailbox,)).fetchone()
         if not known:
-            if domain_full(conn, mailbox): return log("sign-up: too many workspaces for one mail domain")
-            if conn.execute("SELECT COUNT(*) FROM signups").fetchone()[0] >= MAX_PENDING: return log("sign-up: too many open links")
+            if domain_full(conn, mailbox): return "too many workspaces for one mail domain"
+            over = conn.execute("SELECT COUNT(*) FROM signups").fetchone()[0] - MAX_PENDING + 1
+            if over > 0:
+                conn.execute("DELETE FROM signups WHERE rowid IN (SELECT rowid FROM signups ORDER BY expires LIMIT ?)", (over,))
+                log("sign-up: too many open links, the oldest made room")
             conn.execute("INSERT INTO signups VALUES(?,?,?,?)", (token_hash(token), email, mailbox, now(CONFIRM_SECONDS)))
         conn.execute("COMMIT")
         if not deliver(email, *(KNOWN_MAIL if known else CONFIRM_MAIL), token):
             conn.execute("DELETE FROM signups WHERE token_hash=?", (token_hash(token),))
+        elif not known: LIMITS.expect(token_hash(token), (*networks, domain))
     finally: conn.close()
 
-def send_notice(path, email, named): deliver(email, *NOTICE_MAILS[path], **named)
+def send_notice(path, email, named, until=0):
+    """One that cannot be sent now is kept and tried again for a day."""
+    if deliver(email, *NOTICE_MAILS[path], **named) is False: Mail.kept.append((until or time.monotonic() + DAY, path, email, named))
+
+def send_kept():
+    for _ in range(len(Mail.kept)):
+        if mail_paused(): return
+        until, *notice = Mail.kept.popleft()
+        if time.monotonic() < until: send_notice(*notice, until)
+        else: log("notice not sent within a day, given up:", notice[0])
 
 def owner_address(ws):
     conn = connect()
@@ -2005,9 +2041,8 @@ def notify(jobs, path, ws, to, **named):
     nothing about what was done. named: what the text says besides, never
     anything that a request brought along."""
     if not to: return
-    full = LIMITS.take_all(((("notice", path, ws), NOTICES_PER_WORKSPACE, DAY), (("notices", path), NOTICES_PER_DAY, DAY)))
     try:
-        if full is not None: raise queue.Full
+        if not LIMITS.take(("notice", path, ws), NOTICES[path], DAY): raise queue.Full
         jobs.put_nowait(("notice", path, to, named))
     except queue.Full: log("notice not sent, too many:", path, "for workspace", ws)
 
@@ -2021,7 +2056,7 @@ def serve_mail(jobs):
         if job is None: return
         try:
             if job: prune_signups(); {"sign-up": begin_signup, "notice": send_notice}[job[0]](*job[1:])
-            if time.monotonic() - kept >= PRUNE_SECONDS: kept = time.monotonic(); housekeeping()
+            if time.monotonic() - kept >= PRUNE_SECONDS: kept = time.monotonic(); housekeeping(); send_kept()
             # Nothing to do in a database that was not replaced, except to take out old lines.
             if time.monotonic() - applied >= DAY: applied = time.monotonic(); apply_journal()
         except Exception as e: log_exception(e)
@@ -2142,7 +2177,8 @@ class Limits:
         self.taken = 0
         self.large, self.working, self.answers = threading.Lock(), threading.BoundedSemaphore(MAX_WORKING), Counter()
         self.held = 0  # bytes of MAX_HELD, inflight and answers included
-        self.traffic = {}  # workspace: (until, bytes sent since its day began)
+        self.traffic = {}  # workspace: (until, bytes sent since its day began, the same by key hash without withdrawn keys)
+        self.expected = {}  # hash of a link: (until, counts to give back when it is used)
 
     def _live(self, key):
         entries, at = self.recent[key], time.monotonic()
@@ -2161,7 +2197,7 @@ class Limits:
             self.taken += 1
             if self.taken % 1000 == 0:  # forget workspaces and addresses that are gone
                 for key in [k for k, e in self.recent.items() if not e or e[-1][0] <= time.monotonic()]: del self.recent[key]
-                for ws in [k for k, (until, _) in self.traffic.items() if until <= time.monotonic()]: del self.traffic[ws]
+                for ws in [k for k, (until, *_) in self.traffic.items() if until <= time.monotonic()]: del self.traffic[ws]
             for n, (key, limit, _) in enumerate(wanted):
                 if (len(self._live(key)) if key in self.recent else 0) >= limit: return n
             for key, _, seconds in wanted: self.recent[key].append((time.monotonic() + seconds, 1))
@@ -2208,13 +2244,42 @@ class Limits:
                 self.held -= size; self.answers[ws] -= size
                 if not self.answers[ws]: del self.answers[ws]
 
-    def sent(self, ws, size=0):
-        """Bytes sent for a workspace today, size included."""
+    def sent(self, key, size=0):
+        """Count what was sent with a key today. Why it gets nothing more, or None."""
         with self.lock:
-            until, total = self.traffic.get(ws, (0, 0))
-            if until <= time.monotonic(): until, total = time.monotonic() + DAY, 0
-            if size: self.traffic[ws] = until, total + size
-            return total + size
+            until, total, by = self.traffic.get(key.ws) or (0, 0, {})
+            if until <= time.monotonic(): until, total, by = time.monotonic() + DAY, 0, {}
+            if size:
+                by[key.hash] = by.get(key.hash, 0) + size
+                self.traffic[key.ws] = until, total + size, by
+            if by.get(key.hash, 0) >= MAX_SENT_KEY: return "this key used up its downloads for a day"
+            if sum(by.values()) >= MAX_SENT or total + size >= MAX_SENT_EVER: return "this workspace used up its downloads for a day"
+
+    def withdrawn(self, ws, hashed):
+        """What a key took is given back to the others when it is gone."""
+        with self.lock:
+            if ws in self.traffic: self.traffic[ws][2].pop(hashed, None)
+
+    def usage(self, ws):
+        """(bytes of today, the same by key hash)"""
+        with self.lock:
+            until, total, by = self.traffic.get(ws) or (0, 0, {})
+            return (total, dict(by)) if until > time.monotonic() else (0, {})
+
+    def give_back(self, *keys):
+        with self.lock:
+            for key in keys:
+                if self.recent.get(key): self.recent[key].pop()
+
+    def expect(self, link, keys):
+        """Remember what a sign-up was counted under until its link is over."""
+        with self.lock:
+            for old in [k for k, (until, _) in self.expected.items() if until <= time.monotonic()]: del self.expected[old]
+            self.expected[link] = time.monotonic() + CONFIRM_SECONDS, keys
+
+    def confirmed(self, link):
+        with self.lock: _, keys = self.expected.pop(link, (0, ()))
+        self.give_back(*keys)
 
     def shrink(self, ws, size):
         """The body of a request is gone, the request itself is not finished."""
@@ -2271,9 +2336,10 @@ def parse_ip(given):
     return getattr(ip, "ipv4_mapped", None) or ip
 
 def networks_of(ip):
-    """The network that one customer has, and the range around it. Many customers
-    get a whole IPv6 /56 to themselves, so a /64 would be too small to count by."""
-    kind, sizes = (ipaddress.IPv4Network, (32, 24)) if ip.version == 4 else (ipaddress.IPv6Network, (56, 48))
+    """The network that one customer has, the range around it, and the block around
+    that, which is often all of one small provider. Many customers get a whole IPv6
+    /56 to themselves, so a /64 would be too small to count by."""
+    kind, sizes = (ipaddress.IPv4Network, (32, 24, 16)) if ip.version == 4 else (ipaddress.IPv6Network, (56, 48, 32))
     return tuple(str(kind((int(ip), size), strict=False)) for size in sizes)
 
 def within(ip, networks): return any(ip in network for network in networks)
@@ -2776,7 +2842,7 @@ class H(BaseHTTPRequestHandler):
             refused = standing(who_is(self._bearer()))
             if refused: return refused
             with LIMITS.room(len(raw)) as busy: answer = (503, {"error": busy}) if busy else handle_rpc(key, raw)
-            LIMITS.sent(key.ws, len(answer[1] or b"") if isinstance(answer[1], bytes) else 0)
+            LIMITS.sent(key, len(answer[1]) if isinstance(answer[1], bytes) else 0)
             return answer
         self._share(key.ws, MAX_WORKSPACE_REQUESTS, self._length(), MAX_BODY, work)
 
@@ -2808,10 +2874,12 @@ class H(BaseHTTPRequestHandler):
         refused = standing(key)
         if refused: return self._refuse(*refused)
         if not key.agent: return self._refuse(403, "this is the owner key; agents use a key of their own")
-        if not LIMITS.take(key.ws, RATE_LIMIT): why = "rate limit, retry in a minute"
-        elif LIMITS.sent(key.ws) >= MAX_SENT: why = "this workspace used up its downloads for a day"
-        else: return key
-        GUARD.agent(key, FAST)
+        # Counted against a key only if it alone made as many calls in a minute as
+        # the workspace may: not when the others used up what they share.
+        fast = not LIMITS.take(("calls", key.hash), RATE_LIMIT)
+        why = "rate limit, retry in a minute" if not LIMITS.take(key.ws, RATE_LIMIT) else LIMITS.sent(key)
+        if not why: return key
+        if fast: GUARD.agent(key, FAST)
         self._refuse(429, why)
 
     def _owner(self, path, post):
@@ -2882,7 +2950,7 @@ class H(BaseHTTPRequestHandler):
     def networks(self):
         """Where a request comes from, for counting sign-ups, see networks_of."""
         ip = parse_ip(self._forwarded() if TRUST_PROXY == "on" else self.client_address[0])
-        return networks_of(ip) if ip else ("unknown", "unknown")
+        return networks_of(ip) if ip else ("unknown",) * 3
 
     def _public(self, path, post):
         """The sign-up pages. All strangers together have one small share."""
@@ -2908,7 +2976,7 @@ class H(BaseHTTPRequestHandler):
                 GUARD.stranger(self.net, GUESS)
                 return web_page(410, "This link does not work", "It was used already, or its hour is over. "
                                 '<a href="/signup">Ask for a new one</a>.')
-            LIMITS.take(near, sys.maxsize, DAY)
+            LIMITS.take(near, sys.maxsize, DAY); LIMITS.confirmed(token_hash(token))
             log("sign-up confirmed, workspace", made["workspace_id"])
             return welcome_page(made)
         length = self._length() if post else 0
@@ -2937,20 +3005,22 @@ class H(BaseHTTPRequestHandler):
             return web_page(400, "Please check the form", esc(str(e)) + ".", signup_form(), signup_facts())
         closed = self._closed()
         if closed: return closed
-        near, wide = map(private, self.networks())
+        near, wide, block = (("open", size, private(net)) for size, net in enumerate(self.networks()))
         busy = web_page(503, "Sign-up is busy", "Please try again later.")
         if mail_paused(): return busy
-        full = LIMITS.take_all((
-            (("sign-up", near), SIGNUPS_PER_NETWORK, HOUR), (("sign-up-day", near), SIGNUPS_PER_NETWORK_DAY, DAY),
-            (("sign-up-range", wide), SIGNUPS_PER_RANGE, DAY), ("sign-ups", SIGNUPS_TOTAL, HOUR)))
-        if full in (0, 1, 2): GUARD.stranger(self.net, BAD)
-        if full == 0: return web_page(429, "Too many requests", "There were several from your network. Please try again in an hour.")
-        if full in (1, 2): return web_page(429, "Too many requests", "There were many from your network. Please try again tomorrow.")
+        most = (MAILS_PER_HOUR + 1) // 2 if LIMITS.count(block) else MAILS_PER_HOUR
+        full = LIMITS.take_all(((near, OPEN_PER_NETWORK, DAY), (wide, OPEN_PER_RANGE, DAY), (block, OPEN_PER_BLOCK, DAY), ("sign-up mails", most, HOUR)))
+        if full in (0, 1, 2):
+            GUARD.stranger(self.net, BAD)
+            return web_page(429, "Too many requests", "There were several from your network today whose link was not used. Use one of the links, or try again tomorrow.")
+        if full == 3:
+            log("ALERT: the sign-up messages of this hour are used up")
+            return web_page(503, "Sign-up is busy", "There were too many requests in the last hour. Please try again in an hour.")
         try:
             # The places behind these are for messages to owners.
-            if full or self.server.jobs.qsize() >= MAX_WAITING: raise queue.Full
-            self.server.jobs.put_nowait(("sign-up", email, near))
-        except queue.Full: return busy
+            if self.server.jobs.qsize() >= MAX_WAITING: raise queue.Full
+            self.server.jobs.put_nowait(("sign-up", email, (near, wide, block)))
+        except queue.Full: LIMITS.give_back(near, wide, block, "sign-up mails"); return busy
         return web_page(200, "Check your email", "If the address can be used, a message is on its way. The link in it "
                         "works for one hour. Nothing there after a few minutes? Look in the spam folder, or try again.")
 
@@ -3023,7 +3093,7 @@ class H(BaseHTTPRequestHandler):
         except FileNotFoundError: return self._send(404, {"error": "not found"})
         with f, LIMITS.holding(key.ws, PIECE) as fits:
             if not fits: return self._refuse(503, "too many downloads on this server, retry in a minute")
-            LIMITS.sent(key.ws, os.fstat(f.fileno()).st_size)
+            LIMITS.sent(key, os.fstat(f.fileno()).st_size)
             self._send(200, f, {"Content-Type": "application/octet-stream",
                                 "Content-Disposition": f'attachment; filename="{name}"',
                                 "Content-Security-Policy": "default-src 'none'; sandbox"})
@@ -3150,7 +3220,7 @@ def main(argv):
                                       ("PUBLIC_BASE_URL", PUBLIC_URL),
                                       *(() if SERVE_DRAFTS == "on" else (("PRIVACY_URL", PRIVACY_URL), ("TERMS_URL", TERMS_URL),
                                                                           ("TERMS_VERSION", TERMS_VERSION)))) if not value]
-    log("sign-up is off, not set: " + ", ".join(unset) if unset else
+    log("sign-up is off: BRIDGE_SIGNUP" if SIGNUP_SWITCH == "off" else "sign-up is off, not set: " + ", ".join(unset) if unset else
         f"sign-up is on, up to {WORKSPACE_CAP} workspaces, {NEW_PER_DAY} new ones a day")
     if SERVE_DRAFTS == "on": log("the pages /privacy and /terms are DRAFTS with placeholders (BRIDGE_SERVE_DRAFT_TERMS)")
     if signup_on() and TRUST_PROXY == "off":

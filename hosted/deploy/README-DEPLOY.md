@@ -168,7 +168,8 @@ for example, the server makes another one and all blocks of addresses end.
 | `BRIDGE_BACKUP_DAYS` | Days after which backups are gone, as told to people: 1 to 80, default 35. It changes what the pages say, not what `backup.sh` keeps |
 | `BETA_WORKSPACE_CAP` | Sign-up closes at this many workspaces, default 50 |
 | `BETA_NEW_PER_DAY` | New workspaces by sign-up in 24 hours, default 10 |
-| `SIGNUP_MAILS_PER_DAY` | Sign-up messages in 24 hours, default 80; up to 80 messages to owners come on top |
+| `SIGNUP_MAILS_PER_HOUR` | Sign-up messages in one hour, default 10, all together. Security messages to owners come on top, see below |
+| `BRIDGE_SIGNUP` | `off` closes sign-up at once and leaves everything else as it is; default `on` |
 | `BRIDGE_BLOCK_...` | When addresses and keys are blocked, see [`env.example`](env.example) and "Blocking" in `README-HOSTED.md` |
 | `BRIDGE_BLOCK_ALLOW` | Your own addresses, never blocked. Commands on the server and requests to `127.0.0.1` are never blocked anyway |
 
@@ -181,6 +182,30 @@ shows the drafts at `/privacy` and `/terms`; do not open sign-up to the public
 like that. The server's log says at the start what is missing. Behind the proxy
 set `BRIDGE_TRUST_PROXY=on`, or everyone counts as one address for sign-up and no
 address is ever blocked.
+
+**How many messages there can be in a day**, for choosing the plan of the mail
+service. Security messages have a number of their own for each workspace, which no
+other workspace and no stranger can use up: 3 a day about a replaced owner key, 3
+about an export, 1 about the deletion, 3 about blocked keys, 2 about a suspension.
+
+| | Worst case in a day |
+|---|---|
+| Sign-up: 10 an hour | 240 |
+| Security messages: 12 for each of 50 workspaces and of 10 new ones | 720 |
+| **Total** | **960** |
+
+Real use is a few a day. The 240 only need a flood of sign-up forms, the 720 would
+need every workspace to be misused on the same day. If your plan allows fewer than
+240 messages a day, a flood of forms can use it up, and then the security messages
+are held back too: set `SIGNUP_MAILS_PER_HOUR` so that 24 times its value leaves
+room, for example 2 for a plan with 100 a day. When the service refuses a message to
+an owner, the server tries again every 10 minutes or so for a day; a restart loses
+the ones that wait. Plans change: check yours.
+
+**If somebody floods sign-up:** the log has a line that starts with `ALERT` when the
+messages of an hour are used up. Existing workspaces are not affected. Set
+`BRIDGE_SIGNUP=off` and restart to close sign-up, or wait: it opens again by itself
+when the flood ends.
 
 In Resend, verify the sending domain and **switch click tracking off** for it
 (and open tracking). Click tracking would send the confirmation link, with its
@@ -245,13 +270,13 @@ The limits to know:
 | Large request bodies, answers, downloads and exports in memory | 48 MB together, of these 24 MB for bodies and 9 MB for the answers of one workspace | server |
 | Requests at once per workspace | 8 of its agents, 4 of its owner | server; nginx 8 per token |
 | Requests per minute per workspace | 120 for agents (`BRIDGE_RATE_LIMIT`), 30 for the owner | server |
-| Downloads per workspace | 1 GB a day, answers and files, exports not counted | server |
+| Downloads per workspace | 1 GB a day, answers and files, exports not counted; with one key 500 MB. The share of a replaced or revoked key is given back, up to 3 GB in all | server |
 | Per client address | 16 at once, 5 a second | nginx |
 | Per token | 2 a second | nginx |
 | `/signup` per client address | 6 a minute, burst 5 | nginx |
 | `/signup/confirm` per client address | 10 a minute, burst 5 | nginx |
-| Sign-up requests | 5 an hour and 10 a day per IPv4 address or IPv6 /56, 20 a day per IPv4 /24 or IPv6 /48, 60 an hour in all | server |
-| Sign-up messages a day | 5 per mailbox (2 asked for from one network), 10 per mail domain except large providers, 80 in all | server |
+| Sign-up requests whose link is not used | 3 a day per IPv4 address or IPv6 /56, 6 per IPv4 /24 or IPv6 /48, 20 per IPv4 /16 or IPv6 /32 | server |
+| Sign-up messages | 5 a day per mailbox (2 asked for from one network), 10 a day per mail domain except large providers; 10 an hour in all, and once 5 went out only for a /16 or IPv6 /32 that did not ask in the last day | server |
 | New workspaces | 1 per mailbox, 3 per mail domain except large providers, 3 a day per network, 10 a day in all, 50 in all | server |
 | Export | 10 a day per workspace, 1 at a time per workspace, 3 at once in all, 10 minutes each | server; nginx 1 per token |
 
