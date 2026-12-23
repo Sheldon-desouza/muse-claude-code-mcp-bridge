@@ -144,7 +144,7 @@ We use these processors:
 
 | Processor | What for | What they receive |
 |---|---|---|
-| Resend | Sending emails: the confirmation link, a note that the address already has a workspace, and the four notices to owners | Your email address and the email, including the confirmation link |
+| Resend | Sending emails: the confirmation link, a note that the address already has a workspace, and the notices to owners | Your email address and the email, including the confirmation link |
 | [HOSTING PROVIDER] | Renting the server the service runs on | Everything stored on or passing through the server, including backups kept there |
 
 Encrypted copies of backups may also be held by
