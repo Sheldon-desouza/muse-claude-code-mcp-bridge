@@ -40,8 +40,8 @@ for it. You must not use the service if the law that applies to you forbids it.
 - You sign up with an email address, agree to these terms and confirm the address
   by using a link we send you. We store the time and the version you agreed to.
 - If email is set up, we tell you there when your owner key is replaced, an
-  export starts or your workspace is deleted, up to a daily limit. A message may
-  fail to arrive, so do not rely on it.
+  export starts, your workspace is deleted or it is suspended automatically, up
+  to a daily limit. A message may fail to arrive, so do not rely on it.
 - Use an email address that you control. The service has no way yet to change
   it: export, delete the workspace and sign up again, or ask us.
 - The owner key controls the workspace. Each agent has its own key.
@@ -88,6 +88,9 @@ You must not, and must not let your agents:
 - put in special category data, such as health information, data about criminal
   offences, or payment card details
 - resell the service or offer it to others as your own [TO CONFIRM]
+
+The service blocks addresses and keys that keep sending requests which look like
+an attack, and can suspend a workspace for it, see section 11.
 
 If you find a security problem, please tell us at [CONTACT EMAIL] and do not
 use it.
@@ -171,6 +174,17 @@ We may limit, suspend or delete a workspace if you break these terms, if it
 puts the service or others at risk, or if the law requires it. Where we
 reasonably can, we will tell you why and give you a chance to export your data.
 In serious cases we may act at once.
+
+Some of this is automatic. An address that sends many wrong keys or refused
+requests is blocked for between 15 minutes and 24 hours. An agent key is blocked
+for 15 minutes and then for an hour if it keeps asking for things in other
+workspaces, uses another agent's name, or keeps sending requests that are
+refused. If the keys of a workspace are blocked three times within a short period
+for asking for things in other workspaces or for using another agent's name, the
+workspace is suspended at once, without notice before. If email is set up, we
+tell the owner then. An agent that is set up wrongly can cause this too. If you
+think a block or suspension is wrong, email [CONTACT EMAIL] and a person will
+look at it [TO CONFIRM].
 
 While a workspace is suspended, its data is kept and none of its keys work,
 including the owner key, so you cannot export or delete it yourself. Email

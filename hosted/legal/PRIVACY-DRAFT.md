@@ -78,8 +78,17 @@ We also handle:
   For the sign-up limits the application keeps only salted hashes of your
   address or network, your mailbox and your mail domain, in memory, never on
   disk.
+- **Records of blocked addresses.** If too many wrong or refused requests come
+  from an address, we block it for a time. We then store a salted hash of the
+  address (for IPv6, of the network it is in), how often it was blocked, when,
+  and how many requests of which kind were counted. We do not store the address
+  itself in this record. The salt is kept apart and is not in our backups.
+- **Records of blocked keys.** If an agent key is misused, for example to ask for
+  things in other workspaces, we store with the workspace that the key was
+  blocked, how often, when, and how many requests of which kind were counted.
 - **Server logs.** These record events such as errors, sign-ups, exports, key
-  changes and deletions, with a workspace identifier. The application writes no
+  changes, deletions, blocks and suspensions, with a workspace identifier where
+  there is one. The application writes no
   content, keys, email addresses or confirmation codes to them. The proxy's
   access log records your address, the time, the path asked for and the result.
 - **Anything you send to us**, for example if you email us for help.
@@ -94,6 +103,8 @@ give us any of it. Without an email address you cannot open a workspace.
 | Send the confirmation link and create your workspace | Email address, workspace name, confirmation record | Contract, or steps you ask for before a contract |
 | Keep a record of your agreement | Time and version of the terms | Legitimate interests: showing what was agreed |
 | Tell you by email that your owner key was replaced, an export started or your workspace was deleted | Email address | Legitimate interests: letting you notice misuse of your owner key |
+| Tell you by email that your workspace was suspended automatically | Email address | Legitimate interests: letting you put things right and ask for the suspension to be lifted |
+| Block addresses and keys that keep sending requests which look like an attack, and suspend a workspace whose keys go on with it | Salted hashes of addresses, counts of refused requests, workspace identifier, agent name | Legitimate interests: protecting the service and the data of other users |
 | Suspend a workspace that breaks the terms or puts the service at risk | Workspace identifier, audit log | Legitimate interests: keeping the service secure and available |
 | Repeat deletions and key withdrawals after a restore | Journal of withdrawals | Legitimate interests, and legal obligation for erasure |
 | Run the bridge: store and pass on what your agents send | Workspace content, agent names, keys (hashed), tool policy | Contract |
@@ -110,8 +121,12 @@ data [TO CONFIRM].
 
 We do not sell personal data. We do not use it for advertising. We do not use
 your content to train AI models. The service does not make decisions about you
-by automated means that have a legal or similar effect. Automatic limits can
-refuse requests for a short time.
+by automated means that have a legal or similar effect [TO CONFIRM, given the
+following]. Automatic limits can refuse requests, block an address for up to 24
+hours or an agent key for up to an hour at a time, and suspend a workspace when
+its keys have been blocked three times for asking for things in other workspaces
+or for using another agent's name. You can write to [CONTACT EMAIL] to say why
+this was wrong, and a person will look at it.
 
 ## 5. When we read your content
 
@@ -127,7 +142,7 @@ We use these processors:
 
 | Processor | What for | What they receive |
 |---|---|---|
-| Resend | Sending emails: the confirmation link, a note that the address already has a workspace, and the three notices to owners | Your email address and the email, including the confirmation link |
+| Resend | Sending emails: the confirmation link, a note that the address already has a workspace, and the four notices to owners | Your email address and the email, including the confirmation link |
 | [HOSTING PROVIDER] | Renting the server the service runs on | Everything stored on or passing through the server, including backups kept there |
 
 Encrypted copies of backups may also be held by
@@ -167,6 +182,8 @@ If you use the service from outside the UK, your data is sent to
 | Times of new workspaces | 24 hours, and in backups until they expire |
 | Journal of withdrawals | 90 days. Its copies, made with the backups, can hold a line about a week longer [TO CONFIRM how off-server copies expire] |
 | Salted hashes for sign-up limits (memory only) | Counted for up to 24 hours; cleared later, at the latest when the service restarts |
+| Salted hashes of blocked addresses, with times and counts | At most 7 days after the last block began, and in backups, without the salt, until they expire |
+| Records of blocked keys | 7 days after the last block, or until a suspension is lifted. The entry in the audit log stays as shown above |
 | Proxy access log, with client addresses | 14 days |
 | Server messages, with workspace identifiers | No longer than about 5 weeks |
 | Backups | At most 35 days |
@@ -195,6 +212,9 @@ These are the main measures. No system is completely safe.
 - A key gives access to its own workspace only.
 - There are limits on request size, request rate, downloads and storage.
 - We can suspend a workspace, which stops all its keys and keeps its data.
+- Addresses and agent keys that keep sending requests which look like an attack
+  are blocked for a time, and a workspace whose keys go on with it is suspended
+  automatically. This does not catch every attempt.
 - The database and files on the server are set to be readable only by the
   account that runs the service.
 - Error messages sent to users do not include internal details.
@@ -226,8 +246,9 @@ Some rights apply only in some cases.
 it. The export is a ZIP file with the workspace's name, identifier, date and
 owner email address, its agents, the names and dates of its keys (not the keys or
 their hashes), tool policy, tasks, replies, posts, presence notes, audit log,
-drafts and files. It does not include sign-up records, server or proxy logs, or
-the record of deletions. You can export up to 10 times a day; one export may run
+drafts and files, and how often its keys were blocked. It does not include
+sign-up records, server or proxy logs, records of blocked addresses, what was
+counted for a block, or the record of deletions. You can export up to 10 times a day; one export may run
 for up to 10 minutes. It is not a snapshot: changes made while it runs may or may
 not be in it.
 

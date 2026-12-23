@@ -135,6 +135,11 @@ not start without it, with one that belongs to another database, or with a
 database that was last used before the journal reaches back. See
 [`restore.md`](restore.md). Set the same value in both settings files.
 
+The folder also gets a file `block-salt`, which the server makes. The hashes of
+blocked addresses in the database mean nothing without it, so it is not backed up:
+`backup.sh` copies only the journal from this folder. Without it, on a new server
+for example, the server makes another one and all blocks of addresses end.
+
 ### Other settings
 
 | Setting | Meaning |
@@ -143,7 +148,9 @@ database that was last used before the journal reaches back. See
 | `BRIDGE_BACKUP_DAYS` | Days after which backups are gone, as told to people: 1 to 80, default 35. It changes what the pages say, not what `backup.sh` keeps |
 | `BETA_WORKSPACE_CAP` | Sign-up closes at this many workspaces, default 50 |
 | `BETA_NEW_PER_DAY` | New workspaces by sign-up in 24 hours, default 10 |
-| `SIGNUP_MAILS_PER_DAY` | Sign-up messages in 24 hours, default 80; up to 60 messages to owners come on top |
+| `SIGNUP_MAILS_PER_DAY` | Sign-up messages in 24 hours, default 80; up to 80 messages to owners come on top |
+| `BRIDGE_BLOCK_...` | When addresses and keys are blocked, see [`env.example`](env.example) and "Blocking" in `README-HOSTED.md` |
+| `BRIDGE_BLOCK_ALLOW` | Your own addresses, never blocked. Commands on the server and requests to `127.0.0.1` are never blocked anyway |
 
 ### Sign-up email
 
@@ -152,7 +159,8 @@ Sign-up is on only when `RESEND_API_KEY`, `SIGNUP_FROM_EMAIL`,
 For a trial, `BRIDGE_SERVE_DRAFT_TERMS=on` takes the place of the last three and
 shows the drafts at `/privacy` and `/terms`; do not open sign-up to the public
 like that. The server's log says at the start what is missing. Behind the proxy
-set `BRIDGE_TRUST_PROXY=on`, or everyone counts as one address.
+set `BRIDGE_TRUST_PROXY=on`, or everyone counts as one address for sign-up and no
+address is ever blocked.
 
 In Resend, verify the sending domain and **switch click tracking off** for it
 (and open tracking). Click tracking would send the confirmation link, with its
@@ -291,7 +299,9 @@ choice. Certificate expiry is best watched from there too.
 - nginx error log: only critical entries, which can include a client address and
   a request line. None for the sign-up paths.
 - System log (journald): the server's messages, with workspace ids, paths and
-  error types, never content, keys, email addresses or confirmation tokens. It has no request
+  error types, never content, keys, email addresses or confirmation tokens. Blocks
+  are in it with their counts, without the address or its hash. Lines that start
+  with `ALERT` need a look: an automatic suspension is one of them. It has no request
   log. Set `MaxRetentionSec=30day` and `MaxFileSec=1day` in
   `/etc/systemd/journald.conf`, then `sudo systemctl restart systemd-journald`.
 - If `rsyslog` is installed it keeps a second copy in `/var/log/syslog`; check
@@ -314,7 +324,8 @@ says this, and has to be changed with it.
 | Large answers waiting for clients | 40 |
 | Small answers waiting for clients | 64 |
 | SQLite caches | 128 |
-| **Total** | **517** |
+| Counts for blocking, at most 10,000 addresses | 5 |
+| **Total** | **522** |
 
 **Measured on macOS, not on Linux, and never under `MemoryMax`:** 33 MB idle;
 peak resident size 665 MB with 8 workspaces sending 12 MB bodies, and 804 MB with
@@ -402,12 +413,25 @@ bridgectl() {
 | `bridgectl create-workspace "name"` | New workspace; the owner key is shown once |
 | `bridgectl list-workspaces [email]` | Id, dates, size, suspension and mail domain of each; no names or content |
 | `bridgectl suspend-workspace ID` | Refuses every key, the owner's too; data is kept |
-| `bridgectl unsuspend-workspace ID` | Lifts it |
+| `bridgectl unsuspend-workspace ID` | Lifts it, with the blocks of its keys and what was counted |
+| `bridgectl list-blocks` | Blocked addresses (as ids, not addresses) and keys, and what was counted for each |
+| `bridgectl unblock ID` | Lifts one block: an `address-...` id from the list, a client address, or a workspace id |
+| `bridgectl clear-blocks` | Lifts all blocks; suspended workspaces stay suspended |
 | `bridgectl delete-workspace ID` | Removes the workspace and everything in it; cannot be undone |
 | `bridgectl rotate-token ID` | New owner key; the old one stops; agent keys stay |
 | `bridgectl reset-limits ID` | Counts policy changes and declarations from zero |
 | `bridgectl apply-journal` | Applies the journal, as every start does |
 | `bridgectl new-journal` | Only when the journal and all copies are lost, see `restore.md` |
+
+If you set `BRIDGE_BLOCK_SALT`, add it to `bridgectl` as well, or `unblock` cannot
+find a client address.
+
+After an automatic suspension, look at `bridgectl list-blocks` before you lift it.
+It has the counts: "ids of other workspaces", "names of other senders" and "ids or
+names that match nothing". They are signs, not proof: an agent that is set up
+wrongly, or that was moved from one workspace to another, can cause them, and so
+can somebody with a stolen key. Ask the owner, lift the suspension, and have the
+owner replace the agent keys at once.
 
 They work while the server runs, and send no email: tell the owner yourself. A
 suspended owner can neither export nor delete. To let them export, lift the

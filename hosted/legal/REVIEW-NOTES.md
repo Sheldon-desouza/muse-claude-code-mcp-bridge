@@ -59,17 +59,31 @@ the files provide for it but it can only be verified on the real server.
     provider, if any, is not claimed.
 15. No cookies, scripts or third party content on any page.
 16. Emails sent: the confirmation link; a note that the address already has a
-    workspace; and to owners, when over HTTP the owner key is replaced, an export
-    starts or the workspace is deleted (at most 3 a day of each kind per
-    workspace, 20 of each kind in all). Commands on the server send nothing, so a
-    suspension is not announced. Telling owners about changes to the pages means
+    workspace; to owners, when over HTTP the owner key is replaced, an export
+    starts or the workspace is deleted; and to owners when their workspace is
+    suspended automatically (at most 3 a day of each kind per workspace, 20 of
+    each kind in all). Commands on the server send nothing, so a suspension by
+    the operator is not announced. Telling owners about changes to the pages means
     sending by hand.
 17. Unused workspaces are never removed.
 18. The application logs no content, keys, email addresses or confirmation codes.
     The proxy logs no query string or Authorization header. Server set-up.
-19. Operator commands exist to list, suspend, unsuspend and delete a workspace
-    and to replace an owner key. There is none to change an email address or to
-    export for someone.
+19. Operator commands exist to list, suspend, unsuspend and delete a workspace,
+    to replace an owner key, and to list and lift blocks. There is none to change
+    an email address or to export for someone.
+20. Blocking of addresses: after 20 wrong keys, links or admin tokens, or 100
+    refused requests in all, within 10 minutes, for 15 minutes, then an hour, then
+    24 hours each time. Stored: a salted hash of the IPv4 address or IPv6 /56,
+    number, times and counts. Removed at most 7 days after the last block began.
+    Backups of the database contain these rows until they expire; the salt is in
+    a file that `backup.sh` does not copy. Server set-up: provider snapshots of
+    the whole disk would contain both.
+21. Blocking of agent keys: after 10 requests for ids of other workspaces or with
+    another agent's name (30 for all keys of a workspace), or 200 that match
+    nothing or go on after a refusal, within 10 minutes, for 15 minutes, then an
+    hour. At the third block for the first kind within 7 days of the one before,
+    the workspace is suspended. Records go after 7 days, or when a suspension is
+    lifted. A valid key works from a blocked address.
 
 ## Where the code does not support more than the drafts say
 
@@ -132,9 +146,15 @@ the files provide for it but it can only be verified on the real server.
 17. **Charging later.** The terms say nobody is charged without agreeing.
 18. **Breach and records.** Keep a record of processing and a breach plan.
     Decide whether a data protection impact assessment is needed.
-19. **Legal notices on the site** (business name, address and email), and the
+19. **Automated blocking and suspension.** Decide whether an automatic suspension
+    is a decision with a legal or similarly significant effect under the rules on
+    automated decisions in UK GDPR, as changed by the Data (Use and Access) Act
+    2025, and what has to be said and offered then. The drafts promise that a
+    person looks at an objection: that has to be done in practice. The drafts name
+    the default numbers; other settings mean changing them.
+20. **Legal notices on the site** (business name, address and email), and the
     licence of the published code next to these terms.
-20. **Other retention periods:** emails held by Resend, and messages people
+21. **Other retention periods:** emails held by Resend, and messages people
     send to us.
-21. **Reselling.** Whether the terms should forbid offering the service to
+22. **Reselling.** Whether the terms should forbid offering the service to
     others.
