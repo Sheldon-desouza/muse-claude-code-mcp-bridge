@@ -3041,7 +3041,9 @@ class Deploy(unittest.TestCase):
                 self.assertIn("proxy_request_buffering off;", inside); self.assertLess(inside.index('if ($bridge_key = "")'), inside.index("proxy_pass")); self.assertEqual(int(most[1]), 12_000_000)
             elif most: self.assertLess(int(most[1]), 16_000)
         self.assertIn('if ($http_transfer_encoding)', main[:first])
-        for zone in ("bridge_conn_ip", "bridge_conn_all"): self.assertIn(zone, " ".join(self.value(main[:first], "limit_conn", True)))
+        most = {k: int(v) for k, v in (x.split() for x in self.value(main[:first], "limit_conn", True))}
+        # Slow requests that nginx still collects count, so a few addresses must not reach the limit for all.
+        self.assertGreaterEqual(most["bridge_conn_all"], 15 * most["bridge_conn_ip"]); self.assertLess(2 * most["bridge_conn_all"], 768)
     def test_service(self):
         unit = dict(x.split("=", 1) for x in self.read("bridge.service").splitlines() if "=" in x)
         high, most = (int(unit[k].rstrip("M")) for k in ("MemoryHigh", "MemoryMax")); self.assertLess(high, most)

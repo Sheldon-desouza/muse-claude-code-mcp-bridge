@@ -267,7 +267,7 @@ The limits to know:
 |---|---|---|
 | Request body | 12,000,000 bytes (sign-up form 4,096) | server and proxy |
 | Attachment | 8 MB decoded | server |
-| Connections served at once | 64; through the proxy 56 | server; nginx |
+| Connections served at once | 64; the proxy takes up to 300, slow ones that it still collects included | server; nginx |
 | Large request bodies, answers, downloads and exports in memory | 48 MB together, of these 24 MB for bodies and 9 MB for the answers of one workspace | server |
 | Requests at once per workspace | 8 of its agents, 4 of its owner | server; nginx 8 per token |
 | Requests per minute per workspace | 120 for agents (`BRIDGE_RATE_LIMIT`), 30 for the owner | server |
