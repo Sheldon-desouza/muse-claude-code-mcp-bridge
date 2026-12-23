@@ -10,8 +10,11 @@ read. Do not put it on the internet for other people yet: the list under
 A security review of the first v0.4.0 found thirteen problems, B-01 to B-13. A
 second review, of the fixes, found fifteen more, H-01 to H-15. This is where
 they stand. What was added since then, keys per agent, sign-up, export and
-deletion, had a third review. The changes made in answer to it, and the
-[blocking](#blocking) added after it, have tests but have not been reviewed yet.
+deletion, had a third review, and the [blocking](#blocking) with everything else a
+fourth. **All of these were internal and automated: an AI agent attacked a copy of
+the server and read the code. Nobody independent has audited it, and it is not
+deployed anywhere yet.** The changes made in answer to the fourth review have tests
+but have not been reviewed again.
 
 ### Fixed after the first review
 
@@ -80,9 +83,10 @@ so that one cannot fill the disk for the others.
   refused and logged. Only the two agents of a task can reply to it or close
   it. See [Keys](#keys) for what a name does and does not say.
 - **H-06, no total limit on uploads in memory.** Request bodies over 64 KB may
-  take 48 MB together, counted as received. After that large ones get a 503,
-  small ones still pass. Working on a request takes up to about ten times its
-  size, so only four tool calls are worked on at once, of these one large one.
+  take 24 MB together, counted as received, and with large answers, downloads and
+  exports 48 MB. After that large ones get a 503, small ones still pass. An
+  attachment is taken out of a request before the rest is decoded, and three tool
+  calls are worked on at once, of these one large one.
 - **H-07, names that sound like authority.** More names are refused, also when
   digits or letter pairs stand in for letters (`0wner`, `adrnin`), and so are
   capabilities that read like an approval. The kind of an agent is one of
@@ -132,9 +136,12 @@ so that one cannot fill the disk for the others.
   is blocked, but somebody with many addresses, or who stays below the limits, is
   not. Keys are 256 random bits, so guessing is hopeless either way.
   [Blocking](#blocking) has the full list of what it cannot do.
-- **Whoever holds one agent key of a workspace can get that workspace
-  suspended**, by misusing the key until it is blocked for the third time. The
-  owner can revoke the key before that, and the operator can lift the suspension.
+- **Whoever holds one agent key of a workspace can stop its agents**, by misusing
+  the key until the workspace is suspended. With the default settings that takes at
+  least 75 minutes, however many keys are used, and the owner is emailed at each
+  block before it. The owner key goes on working, so the owner can withdraw the key
+  and lift the suspension, once in 7 days. Messages can fail to arrive, and a
+  workspace that the operator made has no address to send them to.
 - **An injected agent can still make a mess inside its own workspace**: fill
   inboxes, push out old artifacts, posts and routine audit entries, use up the
   1,000 policy and declaration changes, and use up the requests and the
@@ -156,10 +163,18 @@ so that one cannot fill the disk for the others.
   key retrying without pause can keep a processor core busy. That holds for a
   blocked key or address as well. The required proxy has to rate limit per key or
   per address.
-- **Someone with many addresses can still block sign-up or take places.** This
-  was only reduced. A domain with a catch-all mailbox still gets 3 workspaces,
-  and many domains and networks can take the 10 new places of a day and use up
-  the 80 messages. There is no other check that a person is real.
+- **Someone determined can still hold up sign-up or take places.** This was only
+  made more expensive. Forms that nobody confirms take no place, but each causes a
+  message, and there are 10 an hour. To use them all up somebody needs forms from
+  about 5 different /16 blocks of IPv4 addresses each hour, blocks that did not ask
+  in the last day; people who come then see that sign-up is busy, until the hour is
+  over. With real mailboxes on several domains, a domain with a catch-all mailbox
+  for example, and several networks, somebody can take the 10 new places of a day, and
+  all 50 in five days. There is no other check that a person is real. What the
+  operator can do: `BRIDGE_SIGNUP=off` closes sign-up and changes nothing else,
+  `BETA_NEW_PER_DAY` and `BETA_WORKSPACE_CAP` bound the places, and
+  `delete-workspace` frees those that were taken. Existing workspaces are not
+  affected.
 - **A stranger can still use up the sign-up messages of one mailbox.** Three
   networks can use up its 5 a day. Forms of an address other than `+` and Gmail
   dots are not recognised as the same mailbox.
@@ -169,12 +184,24 @@ so that one cannot fill the disk for the others.
 - **A key can be withdrawn without the owner asking for it, in one rare case:**
   if the process stops after the journal line and before the database is saved,
   the next start does what the line says, and the owner may need the operator.
-- **A suspended owner cannot export or delete.** The operator has to lift the
-  suspension, or delete the workspace.
+- **A legal hold stops export and deletion.** Without one, a suspended owner can do
+  both, see [Suspension](#suspension).
+- **A restore lifts blocks** that were made after the backup, and forgets how often a
+  key was blocked. Suspensions stay.
+- **A journal of withdrawals that lost its last lines is not noticed.** One that is
+  damaged or has a gap is refused. Compare the last entry, which the log names at
+  each start. There is no protection from somebody who can write to the server's
+  files.
 - **The owner's email address cannot be changed.**
-- **Memory use has not been measured on Linux.** See `deploy/README-DEPLOY.md`;
-  one measurement on macOS was above the limit set for the service.
-- **The proxy configurations have never been run.**
+- **Memory use has not been measured on Linux.** On macOS the load that took 943 MB
+  before now takes 179 MB, with a limit of 700 MB for the service. See
+  `deploy/README-DEPLOY.md`.
+- **The proxy configurations have never been run.** The one for nginx serves IPv4
+  only, because its limits do not hold for IPv6. The one for Caddy is not suitable
+  for open sign-up.
+- **Slow uploads hold a part of the memory budget.** The proxy passes them on as they
+  come, so that nothing without a key fills its disk. Two workspaces that send large
+  requests slowly can make others wait for theirs, for up to 60 seconds at a time.
 - **A lost owner key needs the operator**, and so does a confirmation page that
   never arrived, because the key is only shown there. There is no way to get a
   new one by email.
@@ -185,7 +212,7 @@ so that one cannot fill the disk for the others.
   was counted towards a block. The daily limits on keys, exports and new
   workspaces in all are in the database, and so are blocks and strikes.
 - **An export is not a snapshot.** What changes while it runs can be in it or
-  not. At most 8 exports run at a time, for 10 minutes each at most.
+  not. At most 3 exports run at a time, for 10 minutes each at most.
 - **Deletion does not reach backups.** They have to run out on their own
   schedule, see [Export and deletion](#export-and-deletion).
 
@@ -272,10 +299,14 @@ time of agreement and the version agreed to.
 
 Limits:
 
-- requests: 5 an hour and 10 a day per IPv4 address or IPv6 /56 network, 20 a day
-  per IPv4 /24 or IPv6 /48, 60 an hour in all, 100 open links
-- messages a day: 5 per mailbox, of which 2 asked for from one network; 10 per
-  mail domain, except large mail providers; 80 in all (`SIGNUP_MAILS_PER_DAY`)
+- requests whose link is not used: 3 a day per IPv4 address or IPv6 /56 network, 6
+  per IPv4 /24 or IPv6 /48, 20 per IPv4 /16 or IPv6 /32. One that is confirmed no
+  longer counts
+- messages: 5 a day per mailbox, of which 2 asked for from one network; 10 a day per
+  mail domain, except large mail providers; 10 an hour in all
+  (`SIGNUP_MAILS_PER_HOUR`), the second five only for a /16 or IPv6 /32 that did not
+  ask in the last day
+- 50 open links; a further one takes the place of the oldest
 - new workspaces: 1 per mailbox; 3 per mail domain, except large providers; 3 a
   day per network; 10 a day server-wide (`BETA_NEW_PER_DAY`)
 - sign-up closes at `BETA_WORKSPACE_CAP` workspaces, default 50, and opens again
@@ -284,10 +315,12 @@ Limits:
 
 If the mail service answers that there are too many messages, or fails 5 times in
 a row, mail stops for an hour and the log has a line starting with `ALERT`.
+`BRIDGE_SIGNUP=off` closes sign-up and leaves everything else as it is.
 
 Behind a proxy all requests come from the address of the proxy. Set
 `BRIDGE_TRUST_PROXY=on` there, so that the last address in `X-Forwarded-For`
-counts. Without a proxy that sets this header, leave it off: anybody can write it.
+counts. Without a proxy that sets this header, set it to `off`: anybody can write
+it. With sign-up on, the server does not start until this setting has a value.
 
 The confirmation link has its token in the address. The bridge does not log it.
 Make sure that the proxy does not log the part after `?` either, and switch click
@@ -301,11 +334,13 @@ service holds up other messages and nothing else.
 ## Emails to the owner
 
 When email is set up, the owner of a workspace made by sign-up gets a short fixed
-message when, over HTTP, the owner key is replaced, an export starts or the
-workspace is deleted, and when the workspace is suspended automatically: at most
-3 a day of each kind for one workspace, and 20 a day of each kind in all.
-Commands on the server send nothing, so a suspension by the operator is not
-announced. A message that cannot be sent does not stop the action.
+message when, over HTTP, the owner key is replaced or an export starts (up to 3 a day
+of each), the workspace is deleted, an agent key is blocked (up to 3, naming the
+agent) and when the workspace is suspended automatically (up to 2). These numbers
+belong to each workspace alone: no other workspace and no stranger can use them up,
+but whoever holds the owner key can. Commands on the server send nothing, so a
+suspension by the operator is not announced. A message that cannot be sent does not
+stop the action; the server tries again for a day, and forgets it if it restarts.
 
 ## Export and deletion
 
@@ -317,7 +352,7 @@ the attached files under `files/`, and at the end `manifest.json` with the
 counts, the workspace and its email address. It never has a key or the hash of
 one. It is written while it is read, so it takes little memory. A download that
 was cut off does not open as a ZIP file. The limits are 10 a day and one at a
-time for each workspace, 8 at once on the server, and 10 minutes each.
+time for each workspace, 3 at once on the server, and 10 minutes each.
 
 ```bash
 curl -o workspace.zip localhost:8765/owner/export -H "Authorization: Bearer $OWNER"
@@ -352,19 +387,35 @@ line in a file outside the database (`BRIDGE_JOURNAL`). It holds random
 workspace ids, SHA-256 hashes of old and new random keys, times and the kind of
 action. No names, addresses or content. The line is written to disk before the
 database is saved; if it cannot be written, nothing is done. Lines older than 90
-days are removed, at a start or once a day.
+days are removed, at a start or once a day. Each line has a checksum that covers the
+line before it as well.
 
 At each start, and once a day, the server applies the journal. It refuses to
-start if the journal is missing, belongs to another database, or the database was
-last used before the journal reaches back. `deploy/restore.md` has the steps.
+start if the journal is missing, damaged or has a gap, belongs to another database, or
+the database was last used before the journal reaches back. `deploy/restore.md` has the steps.
 
 ## Suspension
 
-The operator can suspend a workspace, and the server does it by itself after
-repeated misuse of its agent keys, see [Blocking](#blocking). Every key, the
-owner's too, then gets a 403 that says so. Nothing is removed. The owner cannot
-export or delete until the operator lifts the suspension; the operator can delete
-the workspace.
+A suspension stops the agents of a workspace and removes nothing. Every agent key gets
+a 403 that says so. What the owner key can still do depends on the kind:
+
+| Kind | The owner key can | Ended by |
+|---|---|---|
+| Automatic, after repeated misuse of agent keys, see [Blocking](#blocking) | list, replace and revoke agent keys, replace itself, export, delete, end the suspension; not make new agents | the owner, once, or the operator |
+| By the operator (`suspend-workspace`) | export and delete | the operator |
+| By the operator, with `legal-hold` | nothing | the operator |
+
+**To end an automatic suspension**, the owner first replaces or revokes the keys that
+were blocked for it. `GET /owner/agents` names them. Then:
+
+```bash
+curl -X POST localhost:8765/owner/unsuspend -H "Authorization: Bearer $BRIDGE_OWNER_KEY" -d '{}'
+```
+
+The blocks and what was counted are then forgotten. If the server suspends the
+workspace again within 7 days of that, only the operator can end it; everything else
+in the table stays. Both kinds, and that the owner has used the one time, are in the
+journal and hold after a restore.
 
 ## Blocking
 
@@ -375,22 +426,28 @@ with it. These are the defaults; all numbers are [settings](#run-locally).
 |---|---|---|---|
 | An address | Wrong or malformed keys, wrong confirmation links, wrong admin tokens | 20 | Blocked for 15 minutes, then 1 hour, then 24 hours each time |
 | An address | These and other refused requests: no key at all, paths that do not exist, forms that are too large or unreadable, methods that are not supported, requests over the sign-up limits | 100 | The same |
-| An agent key | An id that belongs to another workspace, or `from` with another agent's name | 10 with one key, 30 with all keys of the workspace | The key is blocked for 15 minutes, then 1 hour; the third time **the workspace is suspended** and its owner emailed |
-| An agent key | Ids or names that match nothing, requests that go on after a 429 | 200 | The key is blocked for 15 minutes, then 1 hour each time; never a suspension |
+| An agent key | An id that belongs to another workspace, or `from` with another agent's name | 10 with one key, 30 with all keys of the workspace | The key is blocked for 15 minutes, then 1 hour; if it goes on after that **the workspace is suspended**. The owner is emailed each time |
+| An agent key | Ids or names that match nothing; requests after a 429, if this key alone made as many in the minute as the workspace may | 200 | The key is blocked for 15 minutes, then 1 hour each time, and the owner is emailed; never a suspension |
 
 An address is one IPv4 address or an IPv6 /56. A blocked caller gets a 429 with
 `Retry-After`, before its request body is read. Requests during a block are not
 counted, so they do not make it longer, and no block is longer than 24 hours. After 7
 days without a new block the count of blocks starts again from nothing. What
 browsers and MCP clients ask for by themselves, such as `/.well-known/` and
-`/favicon.ico`, is not counted.
+`/favicon.ico`, is not counted, and neither is what a web page on another site can make
+a visitor's browser send, except with a key in it.
+
+The next step only begins when the block before it is over. Further keys that are
+misused meanwhile are blocked as well, but do not bring a suspension closer, so there
+are always at least two blocks, one after the other, before one.
 
 **Nobody can shut a workspace out without one of its keys.** A valid key works
 from a blocked address, because an outsider can share the address of an honest
 user: an office, a mobile network, a host of agents. Wrong keys, sign-ups and ids
 aimed at a workspace count only against whoever sends them. The owner key is
-never blocked, only suspended with its workspace, so the owner can always revoke
-or replace an agent key that was blocked.
+never blocked, and an automatic suspension leaves it working, so the owner can revoke
+or replace an agent key that was blocked. During a suspension by the operator the
+owner can only export and delete, and during a legal hold nothing.
 
 **Answers do not say whether an id exists.** The answer to an id of another
 workspace is the same, byte for byte, as to one that does not exist, and takes the
@@ -404,9 +461,9 @@ operator sees what was counted.
   an entry `block-key`. Find out what the agent does wrong, then wait, or replace
   its key with the owner key: the new key works at once. The blocks already
   counted for the workspace stay for 7 days, whatever its keys are.
-- *A suspended workspace*: only the operator can lift it, with
-  `unsuspend-workspace`. That also lifts the blocks of its keys and forgets what
-  was counted.
+- *A suspended workspace*: see [Suspension](#suspension). The operator ends any kind
+  with `unsuspend-workspace`, which also lifts the blocks of its keys and forgets
+  what was counted.
 
 The operator has `list-blocks`, `unblock` (an id from the list, an address or a
 workspace id) and `clear-blocks`. A running server notices within a few seconds.
@@ -429,17 +486,20 @@ the database hold these rows until they run out.
   network, so a proxy with a public address does not work with this.
 - Somebody with many addresses, or who stays below the limits, is not blocked.
 - Other people at a blocked address cannot open the sign-up page or the home page
-  until the block ends. A web page that somebody opens can also send wrong
-  requests from that person's address. Keys go on working in both cases.
+  until the block ends. In a browser too old to say where a request comes from, a
+  web page can still send wrong requests from the address of whoever opens it. Keys
+  go on working in both cases.
 - Whoever holds an agent key of a workspace, stolen or not, can bring about its
   suspension.
-- A key that is blocked after about 10 tries and not after 200 can conclude that
-  ids it tried exist somewhere. Ids are random, and each such answer costs one of
-  the three blocks.
+- **The limits themselves can answer whether an id exists in another workspace.** A
+  key that is blocked after 10 tries and not after 200 can conclude it, and somebody
+  who first gives 9 false senders needs only one more call with the id in question:
+  blocked means it exists. An id is 64 random bits, so this only confirms an id that
+  somebody already has, it says nothing about where, and each yes costs a block.
 - Agent names are not unique, so naming an agent that only another workspace has
   counts as a name that matches nothing.
 - It does not take the load off the server: the proxy limits are still needed.
-- The owner can delete the workspace before the third block and sign up again,
+- The owner can delete the workspace before it is suspended and sign up again,
   within the sign-up limits.
 
 ## Tool policy: advice, not protection
@@ -497,8 +557,8 @@ Python standard library only, SQLite storage, MCP as JSON-RPC over
   Only the protocol is tested, no particular client.
 - **Files**: up to 8 MB as base64, or an `https` link for larger media.
   Download with `GET /files/<id>` and an agent key.
-- **Owner routes**: `/owner/agents`, `/owner/export`, `/owner/delete` and
-  `/rotate-token`. These are not tools, so keys do not end up in a chat.
+- **Owner routes**: `/owner/agents`, `/owner/export`, `/owner/delete`,
+  `/owner/unsuspend` and `/rotate-token`. These are not tools, so keys do not end up in a chat.
 - **Pages**: `index.html`, served at `/`, and the sign-up pages.
 
 Results have the shape of v0.3.2: an object with a `notice` first.
@@ -510,7 +570,10 @@ changes of what agents declared. Unfinished tasks for an agent of the workspace
 are never removed; unfinished tasks for an agent that the owner removed can go
 when space is needed, except for `muse` and `claude-code`. Of the rest the oldest go first. Together that is an estimated
 133 MB of disk per workspace at most, so 50 workspaces need about 7 GB, before
-backups. A workspace can also download 1 GB a day, exports not counted.
+backups. A workspace can also download 1 GB a day, exports not counted, and with one
+key half of that, so that one agent cannot use up what the others need.
+`GET /owner/agents` shows how much each key took. When a key is replaced or revoked,
+what it took is given back, up to 3 GB a day in all.
 
 ## Run locally
 
@@ -522,12 +585,13 @@ python3 server.py create-workspace "My workspace"   # owner key shown once
 python3 server.py rotate-token WORKSPACE_ID         # new owner key, old one stops
 python3 server.py reset-limits WORKSPACE_ID         # see below
 python3 server.py list-workspaces [EMAIL]           # ids, sizes, mail domain
-python3 server.py suspend-workspace WORKSPACE_ID    # refuse every key, keep data
+python3 server.py suspend-workspace WORKSPACE_ID    # stop its keys, keep data; the owner can export and delete
+python3 server.py suspend-workspace WORKSPACE_ID legal-hold    # not even that
 python3 server.py unsuspend-workspace WORKSPACE_ID  # lifts its blocks as well
 python3 server.py list-blocks                       # who is blocked, and why
 python3 server.py unblock ID_OR_ADDRESS             # from list-blocks, or a workspace id
 python3 server.py clear-blocks                      # all blocks; suspensions stay
-python3 server.py delete-workspace WORKSPACE_ID     # cannot be undone
+python3 server.py delete-workspace WORKSPACE_ID confirm        # cannot be undone; without confirm it shows which one it is
 python3 server.py apply-journal                     # as every start does
 python3 server.py new-journal                       # only if the journal is lost
 ```
@@ -559,7 +623,7 @@ curl -X POST localhost:8765/admin/rotate-token \
 
 | Setting | Meaning |
 |---|---|
-| `BRIDGE_ADMIN_TOKEN` | Required, 32 characters or more. Creates workspaces. Never give it to an agent. |
+| `BRIDGE_ADMIN_TOKEN` | Required, 32 random characters or more. Creates workspaces. Never give it to an agent. |
 | `BRIDGE_HTTP_ROTATION` | `on` or `off`, default `off`. With `on` the admin token also replaces owner keys over HTTP, so whoever has it can get into every workspace whose id they know. |
 | `BRIDGE_DB`, `BRIDGE_FILES` | Database file and folder for attachments. Default: `bridge.db` and `files/` next to `server.py`. |
 | `BRIDGE_JOURNAL` | Journal of withdrawals. Default: `withdrawn.jsonl` next to the database; in production keep it in a folder of its own. |
@@ -567,7 +631,7 @@ curl -X POST localhost:8765/admin/rotate-token \
 | `BRIDGE_BACKUP_DAYS` | Days after which backups are gone, as the pages and messages say: 1 to 80, default 35. |
 | `BRIDGE_HOST`, `PORT` | Default: `127.0.0.1` and `8765`. |
 | `BRIDGE_RATE_LIMIT` | Requests per minute of the agents of one workspace, default 120. The owner has 30 more. |
-| `BRIDGE_TRUST_PROXY` | `on` or `off`, default `off`. With `on` the client address, for sign-up and for blocking, is the last one in `X-Forwarded-For`. |
+| `BRIDGE_TRUST_PROXY` | `on` or `off`. Required when sign-up is on, otherwise `off` by default. With `on` the client address, for sign-up and for blocking, is the last one in `X-Forwarded-For`. |
 | `BRIDGE_BLOCK_WINDOW_MINUTES` | How long things are counted together for a [block](#blocking): 1 to 1440, default 10. |
 | `BRIDGE_BLOCK_GUESSES` | Wrong keys, links and admin tokens before an address is blocked: 5 or more, default 20. |
 | `BRIDGE_BLOCK_BAD_REQUESTS` | Refused requests of all kinds before an address is blocked: 20 or more, default 100. |
@@ -584,7 +648,8 @@ curl -X POST localhost:8765/admin/rotate-token \
 | `PUBLIC_BASE_URL` | What people reach the server at, `https://` and the host without a path. Used in the links. |
 | `BETA_WORKSPACE_CAP` | Sign-up closes at this number of workspaces, default 50. |
 | `BETA_NEW_PER_DAY` | New workspaces by sign-up in 24 hours, default 10. |
-| `SIGNUP_MAILS_PER_DAY` | Sign-up messages in 24 hours, default 80. |
+| `SIGNUP_MAILS_PER_HOUR` | Sign-up messages in one hour, default 10. `deploy/README-DEPLOY.md` has the most there can be in a day. |
+| `BRIDGE_SIGNUP` | `off` closes sign-up, default `on`. |
 
 Without the settings listed under [Sign-up](#sign-up), sign-up is off. The server does not start with a value it cannot use.
 
@@ -593,15 +658,18 @@ A database made before the keys per agent, or before blocking, is not opened, st
 ## Deploying (a plan for later, do not do this yet)
 
 Any host with Python 3.10 or newer and a disk that is kept. The server is one
-file plus `index.html`. **It needs a reverse proxy in front** (Caddy, Nginx, or
-the one of the hosting provider), for three things that it does not do itself.
+file plus `index.html`. **It needs a reverse proxy in front** (nginx, or the one
+of the hosting provider; stock Caddy cannot do the second of these), for two things
+that it does not do itself.
 Without it the server must not be open to anyone outside, see H-04:
 
 - HTTPS. Keys travel in the Authorization header, so never plain HTTP.
 - A limit on connections and requests per client address. The server only has
   limits per workspace and in total, so a stranger who keeps opening
   connections can still take all 64.
-- Taking in slow requests completely before passing them on.
+
+The proxy must not collect large request bodies on its disk before the server has
+checked the key.
 
 `BRIDGE_HOST=0.0.0.0` is only for containers where the proxy is on another
 address. Run one process: the limits on requests are kept in its memory. An
@@ -613,7 +681,7 @@ has examples.
 
 Payments, a waitlist, user accounts with a password, several owners of one
 workspace, rights per agent, a new owner key by email, a change of email
-address, notifications beyond the four messages to owners, a web
+address, notifications beyond the five kinds of message to owners, a web
 interface for the owner, several server processes, and what is left under
 "Before outside users".
 

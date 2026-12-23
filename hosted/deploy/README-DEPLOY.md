@@ -47,8 +47,8 @@ before it reads any of it. Bodies on all other routes are limited to 10,000 byte
 less than the memory buffer. A body without a length is refused. What this costs:
 a slow upload with a valid key holds a connection of the server and its part of the
 memory budget for up to 60 seconds, and a wrong key with a large body can show as a
-502 instead of a 401. nginx only has to hold all of this if it works as documented:
-check it after the start, with the test in step 7.
+502 instead of a 401. All of this follows the documentation of nginx and has not been
+run: check it before you open the server, with the test in step 7.
 
 ## 1. SSH keys only
 

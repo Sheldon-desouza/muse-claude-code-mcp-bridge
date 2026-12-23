@@ -70,8 +70,9 @@ We also handle:
   created in a day.
 - **A journal of withdrawals.** When a workspace is deleted, a key is revoked or
   replaced, or a workspace is suspended or the suspension lifted, we write the
-  time, the workspace's random identifier, the kind of action and, for keys,
-  hashes of the random keys. It holds no names, addresses or content. It lets us
+  time, the workspace's random identifier, the kind of action, who did it (you, us
+  or the service) and, for keys, hashes of the random keys. It holds no names,
+  addresses or content. It lets us
   repeat these actions after restoring a backup.
 - **Client addresses (IP addresses).** We use them to limit how often requests
   can be made, and they appear in the logs of the proxy in front of the service.
@@ -102,8 +103,8 @@ give us any of it. Without an email address you cannot open a workspace.
 |---|---|---|
 | Send the confirmation link and create your workspace | Email address, workspace name, confirmation record | Contract, or steps you ask for before a contract |
 | Keep a record of your agreement | Time and version of the terms | Legitimate interests: showing what was agreed |
-| Tell you by email that your owner key was replaced, an export started or your workspace was deleted | Email address | Legitimate interests: letting you notice misuse of your owner key |
-| Tell you by email that your workspace was suspended automatically | Email address | Legitimate interests: letting you put things right and ask for the suspension to be lifted |
+| Tell you by email that your owner key was replaced, an export started, a key of one of your agents was blocked or your workspace was deleted | Email address, name of the agent | Legitimate interests: letting you notice misuse of your keys |
+| Tell you by email that your workspace was suspended automatically | Email address, name of the agent | Legitimate interests: letting you put things right and lift the suspension |
 | Block addresses and keys that keep sending requests which look like an attack, and suspend a workspace whose keys go on with it | Salted hashes of addresses, counts of refused requests, workspace identifier, agent name | Legitimate interests: protecting the service and the data of other users |
 | Suspend a workspace that breaks the terms or puts the service at risk | Workspace identifier, audit log | Legitimate interests: keeping the service secure and available |
 | Repeat deletions and key withdrawals after a restore | Journal of withdrawals | Legitimate interests, and legal obligation for erasure |
@@ -124,8 +125,9 @@ your content to train AI models. The service does not make decisions about you
 by automated means that have a legal or similar effect [TO CONFIRM, given the
 following]. Automatic limits can refuse requests, block an address for up to 24
 hours or an agent key for up to an hour at a time, and suspend a workspace when
-its keys have been blocked three times for asking for things in other workspaces
-or for using another agent's name. You can write to [CONTACT EMAIL] to say why
+its keys go on, after two blocks, asking for things in other workspaces or using
+another agent's name. You are emailed at each block, if email is set up, and can
+lift such a suspension yourself, once in 7 days. You can write to [CONTACT EMAIL] to say why
 this was wrong, and a person will look at it.
 
 ## 5. When we read your content
@@ -183,7 +185,8 @@ If you use the service from outside the UK, your data is sent to
 | Journal of withdrawals | 90 days. Its copies, made with the backups, can hold a line about a week longer [TO CONFIRM how off-server copies expire] |
 | Salted hashes for sign-up limits (memory only) | Counted for up to 24 hours; cleared later, at the latest when the service restarts |
 | Salted hashes of blocked addresses, with times and counts | At most 7 days after the last block began, and in backups, without the salt, until they expire |
-| Records of blocked keys | 7 days after the last block, or until a suspension is lifted. The entry in the audit log stays as shown above |
+| Messages to you that our email provider has not taken yet | Up to 24 hours, in memory only, also after you deleted your workspace; gone when the service restarts |
+| Records of blocked keys | 7 days after the last block, or until a suspension is lifted. The time you last lifted a suspension yourself is kept until the workspace is deleted. The entry in the audit log stays as shown above |
 | Proxy access log, with client addresses | 14 days |
 | Server messages, with workspace identifiers | No longer than about 5 weeks |
 | Backups | At most 35 days |
@@ -195,7 +198,8 @@ If you use the service from outside the UK, your data is sent to
 exact name to confirm. The workspace's tasks, messages, files, keys, agent
 records, tool policy, presence notes, audit entries and stored email address are
 removed from the live service at once, and we send a last message to that address
-to say so. What remains is the random identifier of the workspace and the time of
+to say so. If that message cannot be sent at once, the address waits in memory for
+up to 24 hours. What remains is the random identifier of the workspace and the time of
 deletion in the journal of withdrawals, for 90 days, so that the deletion can be
 repeated after a restore; the identifier also appears in server logs until they
 expire. Copies in backups age out within 35 days. Records held by Resend follow
@@ -211,7 +215,7 @@ These are the main measures. No system is completely safe.
 - Deleted database records are overwritten.
 - A key gives access to its own workspace only.
 - There are limits on request size, request rate, downloads and storage.
-- We can suspend a workspace, which stops all its keys and keeps its data.
+- We can suspend a workspace, which stops its agent keys and keeps its data.
 - Addresses and agent keys that keep sending requests which look like an attack
   are blocked for a time, and a workspace whose keys go on with it is suspended
   automatically. This does not catch every attempt.
@@ -252,8 +256,10 @@ counted for a block, or the record of deletions. You can export up to 10 times a
 for up to 10 minutes. It is not a snapshot: changes made while it runs may or may
 not be in it.
 
-**While a workspace is suspended**, none of its keys work, so you cannot export
-or delete it yourself. Your rights still apply: email [CONTACT EMAIL].
+**While a workspace is suspended**, its agent keys do not work, but you can still
+export and delete it yourself with the owner key. The only exception is a legal
+hold: if the law requires us to keep the data, we can stop both for as long as that
+lasts [TO CONFIRM]. Your rights still apply: email [CONTACT EMAIL].
 
 The service has no way yet to change the owner email address. You can export,
 delete the workspace and sign up again with the new address, or ask us.

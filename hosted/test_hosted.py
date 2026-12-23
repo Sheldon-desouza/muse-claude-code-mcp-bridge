@@ -2722,6 +2722,16 @@ class BlockedKeys(BlockCase):
         self.assertEqual(self.lift()[0], 200)
         self.assertEqual([x["op"] for x in m.read_journal()[1] if x["op"].endswith("suspend")], ["suspend", "unsuspend"] * 2)
 
+    def test_old_marks_do_not_hold_up_the_owner(self):
+        """Only keys that were blocked for the present suspension have to go."""
+        mate = self.other.agents["claude-code"]; marks = lambda: self.rows("SELECT agent FROM keys WHERE probed!=0")
+        self.probe(10, mate); self.assertEqual(marks(), [("claude-code",)]); self.time += 7 * 86_400
+        self.suspend(); self.assertEqual(marks(), [("muse",)])
+        self.b.m.unsuspend_workspace(self.other.id); self.assertEqual(marks(), [])
+        self.probe(10); self.time += 7 * 86_400; self.b.m.housekeeping(); self.assertEqual(marks(), [])
+        self.b.m.BLOCK_MISSES = 20; [self.ask(self.key, "bridge_status", id=MISSING) for _ in range(20)]
+        self.assertEqual((self.strikes(), marks()), ([(self.other.id, "muse", 1)], []))  # misses are no reason to withdraw a key
+
     def test_the_owner_can_delete_during_an_automatic_suspension(self):
         self.suspend(); self.assertEqual(self.b.owner(self.other.owner, "/owner/delete", "B")[0], 200); self.assertEqual(self.ping(self.a), 200)
 
@@ -2807,8 +2817,10 @@ class BlockedKeys(BlockCase):
 
     def test_requests_under_way_do_not_add_strikes(self):
         m, record = self.b.m, self.b.m.who_is(self.key); self.probe(10)
+        state = lambda: (self.rows("SELECT blocked FROM keys WHERE agent='muse' AND workspace_id=?", self.other.id), self.rows("SELECT COUNT(*) FROM audit WHERE tool='block-key'"))
+        before = state(); self.time += 60
         for _ in range(35): self.guard.agent(record, m.FOREIGN)
-        self.assertEqual(self.strikes(), [(self.other.id, "", 1)])
+        self.assertEqual((self.strikes(), state()), ([(self.other.id, "", 1)], before))  # nor do they make the block longer
         # One that was waiting for its turn is refused as well.
         real, states = m.who_is, [record]
         m.who_is = lambda given: states.pop() if states else real(given)

@@ -36,9 +36,9 @@ the files provide for it but it can only be verified on the real server.
    terms version.
 6. Revoked or replaced key: its hash is removed from the database at once. It
    stays in the journal of withdrawals for 90 days.
-7. Sign-up limits: 5 requests an hour and 10 a day per IPv4 address or IPv6 /56,
-   20 a day per wider range, 60 an hour in all; 5 messages a day per mailbox (2
-   from one network), 10 per mail domain, 80 in all. Large mail providers are
+7. Sign-up limits: 3 requests a day whose link is not used per IPv4 address or IPv6
+   /56, 6 per wider range, 20 per block around that; 5 messages a day per mailbox (2
+   from one network), 10 per mail domain; 10 an hour in all. Large mail providers are
    excepted from the domain limits.
 8. Logs: proxy access log 14 days, server messages at most about 5 weeks. Server
    set-up.
@@ -59,11 +59,12 @@ the files provide for it but it can only be verified on the real server.
     provider, if any, is not claimed.
 15. No cookies, scripts or third party content on any page.
 16. Emails sent: the confirmation link; a note that the address already has a
-    workspace; to owners, when over HTTP the owner key is replaced, an export
-    starts or the workspace is deleted; and to owners when their workspace is
-    suspended automatically (at most 3 a day of each kind per workspace, 20 of
-    each kind in all). Commands on the server send nothing, so a suspension by
-    the operator is not announced. Telling owners about changes to the pages means
+    workspace; to owners, when over HTTP the owner key is replaced or an export starts
+    (3 a day of each per workspace) or the workspace is deleted, when an agent key is
+    blocked (3, naming the agent), and when the workspace is suspended automatically
+    (2). A message that the provider does not take waits up to 24 hours in memory
+    with the address, also after a deletion. Commands on the server send nothing, so
+    a suspension by the operator is not announced. Telling owners about changes to the pages means
     sending by hand.
 17. Unused workspaces are never removed.
 18. The application logs no content, keys, email addresses or confirmation codes.
@@ -81,14 +82,20 @@ the files provide for it but it can only be verified on the real server.
 21. Blocking of agent keys: after 10 requests for ids of other workspaces or with
     another agent's name (30 for all keys of a workspace), or 200 that match
     nothing or go on after a refusal, within 10 minutes, for 15 minutes, then an
-    hour. At the third block for the first kind within 7 days of the one before,
-    the workspace is suspended. Records go after 7 days, or when a suspension is
-    lifted. A valid key works from a blocked address.
+    hour. If the first kind goes on after two blocks, each less than 7 days after the
+    one before, the workspace is suspended. A step only counts when the block before
+    it is over, so this takes 75 minutes at least. Records go after 7 days, or when a
+    suspension is lifted. A valid key works from a blocked address.
+22. Suspension, two kinds. Automatic: agent keys stop; the owner key can list, replace
+    and revoke agent keys, replace itself, export, delete, and lift the suspension
+    after withdrawing the keys that led to it, once in 7 days; after that the
+    operator has to. By the operator: only export and deletion are left to the owner,
+    and with the word `legal-hold` nothing. Both are repeated after a restore.
 
 ## Where the code does not support more than the drafts say
 
 - Nothing asks or checks that a person is 18 or over.
-- A suspended owner cannot export or delete.
+- During a legal hold the owner can neither export nor delete.
 - There is no way to change an owner email address.
 
 ## For the owner to confirm
@@ -97,9 +104,10 @@ the files provide for it but it can only be verified on the real server.
 - The limit of **3 workspaces per mail domain** (large providers excepted), which
   holds back a team at one organisation.
 - The limit of **3 new workspaces a day per network**.
-- **A suspended owner cannot export or delete.** This bears on the rights of
-  access, portability and erasure. Decide how a request is met while suspended:
-  lifting the suspension, deleting by command, or producing a copy by hand.
+- **Legal hold.** A suspension leaves the owner export and deletion, except with a
+  legal hold, which bears on the rights of access, portability and erasure. Decide
+  when it may be used, for how long, who decides, and what the owner is told. The
+  service sends no message about it.
 - **No way to change an owner email.** This bears on the right to have wrong data
   corrected.
 
@@ -149,8 +157,9 @@ the files provide for it but it can only be verified on the real server.
 19. **Automated blocking and suspension.** Decide whether an automatic suspension
     is a decision with a legal or similarly significant effect under the rules on
     automated decisions in UK GDPR, as changed by the Data (Use and Access) Act
-    2025, and what has to be said and offered then. The drafts promise that a
-    person looks at an objection: that has to be done in practice. The drafts name
+    2025, and what has to be said and offered then. The owner is emailed at each block
+    before one, and can lift the first one without a person. The drafts promise that
+    a person looks at an objection: that has to be done in practice. The drafts name
     the default numbers; other settings mean changing them.
 20. **Legal notices on the site** (business name, address and email), and the
     licence of the published code next to these terms.
