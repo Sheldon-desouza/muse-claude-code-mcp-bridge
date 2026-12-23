@@ -7,7 +7,7 @@ Run: python3 -I hosted/test_hosted.py
 Everything goes over HTTP to a server with a temporary database and folder.
 Tests for limits use a second copy of the module with smaller limits.
 """
-import ast, base64, contextlib, http.client, http.server, importlib.util, inspect, io, json, os, re, socket
+import ast, base64, contextlib, email, http.client, http.server, importlib.util, inspect, io, json, os, re, socket
 import sqlite3, ssl, stat, subprocess, sys, tempfile, threading, time, unittest, urllib.error, zipfile
 from urllib.parse import urlencode
 
@@ -140,6 +140,9 @@ def read_all(s):
     return data
 
 def b64(raw): return base64.b64encode(raw).decode()
+
+def open_and_read(path):
+    with open(path, "rb") as f: return f.read()
 
 
 class Case(unittest.TestCase):
@@ -461,15 +464,22 @@ class Isolation(Case):
         w = self.b.m.Workspace(None, "x")
         with self.assertRaises(AssertionError): w.sql("SELECT * FROM tasks")
         with open(SERVER, encoding="utf-8") as f: tree = ast.parse(f.read())
-        tables = r"\b(FROM|INTO|UPDATE)\s+(keys|agents|policies|tasks|replies|artifacts|posts|presence|audit)\b"
+        tables = r"\b(FROM|INTO|UPDATE)\s+(keys|agents|policies|tasks|replies|artifacts|posts|presence|strikes|audit)\b"
         # Finding out whose key it is cannot be limited to a workspace. It gives
         # nothing away without the key, and there is only this one.
-        login = ("SELECT workspace_id, agent, hash, (SELECT suspended FROM workspaces WHERE id=workspace_id) "
-                 "FROM keys WHERE hash=?")
+        login = ("SELECT workspace_id, agent, hash, (SELECT suspended FROM workspaces WHERE id=workspace_id), "
+                 "blocked FROM keys WHERE hash=?")
         self.assertEqual(inspect.getsource(self.b.m).count("FROM keys WHERE hash=?"), 1)
         self.assertIn("FROM keys WHERE hash=?", inspect.getsource(self.b.m.who_is))
+        # Nor can noticing that an id is somebody else's. One place asks, and it only
+        # ever says yes or no; what is done with that is tested in BlockedKeys.
+        probe, source = self.b.m.ELSEWHERE, inspect.getsource(self.b.m)
+        self.assertEqual((source.count("ELSEWHERE"), source.count("workspace_id!=")), (2, 4))
+        self.assertIn("return sum(conn.execute(ELSEWHERE", inspect.getsource(self.b.m.elsewhere))
+        self.assertEqual((source.count("elsewhere("), re.findall(r"SELECT (?!COUNT|\()", probe)), (3, []))
         seen = 0
         for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and node.value == probe: continue
             if isinstance(node, ast.JoinedStr):
                 parts = "".join(v.value for v in node.values if isinstance(v, ast.Constant))
                 self.assertNotRegex(parts, r"\b(SELECT|INSERT|UPDATE|DELETE)\b.*\b(FROM|INTO|SET)\b")
@@ -1225,6 +1235,7 @@ class AgentKeys(Case):
                            "bridge_reply": {"id": task["id"], "body": "x", "status": "done"},
                            "bridge_send_artifact": {"to": "muse", "type": "file", "title": "x", "content_base64": b64(b"x")},
                            "bridge_post": {"channel": "builds", "body": "x"}, "bridge_presence": {}}.items():
+            self.b.m.GUARD.keys.clear()  # or the key would be blocked, see BlockedKeys
             for claimed in ("claude-code", "nobody", "owner"):
                 self.assertIn("does not match your key", self.b.fails(self.muse, name, from_=claimed, **args), name)
             self.assertIn("from must be a string", self.b.fails(self.muse, name, from_=["muse"], **args))
@@ -1393,7 +1404,7 @@ class Export(Case):
         self.assertEqual((status, headers["Content-Type"], headers["Cache-Control"]), (200, "application/zip", "no-store"))
         self.assertRegex(headers["Content-Disposition"], r'^attachment; filename="workspace-[0-9a-f]{16}\.zip"$')
         out = unzip(raw)
-        self.assertEqual(set(out), {"agents.jsonl", "keys.jsonl", "tool-policy.jsonl", "tasks.jsonl", "replies.jsonl", "posts.jsonl",
+        self.assertEqual(set(out), {"agents.jsonl", "keys.jsonl", "tool-policy.jsonl", "tasks.jsonl", "replies.jsonl", "posts.jsonl", "strikes.jsonl",
                                     "presence.jsonl", "audit.jsonl", "artifacts.jsonl", f"files/{art['file']}", "manifest.json"})
         self.assertEqual([t["id"] for t in out["tasks.jsonl"]][:7], tasks)
         self.assertEqual((out["tasks.jsonl"][7]["params"], out["tasks.jsonl"][0]["body"]), ({"a": [1]}, "\u20ac"))
@@ -1499,6 +1510,8 @@ class Deletion(Case):
             self.b.tool(t, "bridge_post", channel="builds", from_="muse", body="Sesame-post")
             self.b.tool(t, "bridge_presence", from_="muse", doing="Sesame-doing")
             self.b.tool(t, "bridge_set_tool_policy", from_="muse", tool="email.send", policy="go-ahead")
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn:
+            for t in (self.a, self.other): conn.execute("INSERT INTO strikes VALUES(?,'',1,?,'{}')", (t.id, int(time.time())))
         self.folder = os.path.join(self.b.files, self.a.id)
     def delete(self, name, key=None): return self.b.owner(key or self.a.owner, "/owner/delete", name)
     def count(self, ws):
@@ -1982,7 +1995,7 @@ class SignupLimits(SignupCase):
         """S3-10."""
         self.join("Owner+b@example.com", "192.0.2.1", "Mine"); self.b.mails.clear()
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn: hashed = conn.execute("SELECT hash FROM keys JOIN workspaces ON id=workspace_id WHERE email IS NOT NULL").fetchone()[0]
-        key = self.b.m.Key(self.rows("SELECT id FROM workspaces WHERE email IS NOT NULL")[0][0], "", hashed, "")
+        key = self.b.m.Key(self.rows("SELECT id FROM workspaces WHERE email IS NOT NULL")[0][0], "", hashed, "", 0)
         owner = self.b.m.rotate_token(key.ws)["owner_key"]  # by the operator, on the server: no message
         def told(n):
             until = time.monotonic() + 5
@@ -2157,7 +2170,7 @@ class Suspension(Case):
         self.b.m.suspend_workspace(self.a.id)
         for call in calls:
             status, _, body = self.b.http(*call)
-            self.assertEqual(status, 403, call); self.assertIn(b"suspended by the operator", body)
+            self.assertEqual(status, 403, call); self.assertIn(b"this workspace is suspended", body)
         # Also a call that was under way.
         with self.assertRaises(self.b.m.Suspended): self.b.m.call(key, "bridge_presence", {})
         with self.assertRaises(self.b.m.Suspended): self.b.m.delete_workspace(owner, "A")
@@ -2193,6 +2206,485 @@ class Suspension(Case):
         os.unlink(self.b.m.JOURNAL)
         self.assertIn("put it back", run("list-workspaces").stderr); self.assertEqual(run("new-journal").returncode, 0)
         self.assertEqual(run("list-workspaces").returncode, 0)
+
+
+class BlockCase(Case):
+    """Ledger 24 and 25, with a clock that only moves when a test says so."""
+    ENV, LIMITS = {**MAIL, "BRIDGE_TRUST_PROXY": "on"}, {"BLOCK_RECHECK": 0}
+    BAD_IP, W_IP = "198.51.100.7", "203.0.113.9"
+    def setUp(self):
+        super().setUp()
+        self.time = time.time(); self.b.m.CLOCK = lambda: self.time
+        self.guard = self.b.m.GUARD
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn:
+            conn.execute("UPDATE workspaces SET email=name || '@example.com', mailbox=lower(name) || '@example.com'")
+    def at(self, ip, method="POST", path="/mcp", token=None, body=None, **headers):
+        return self.b.http(method, path, token, body, {"X-Forwarded-For": ip, **{k.replace("_", "-"): v for k, v in headers.items()}})
+    def ping(self, token, ip=BAD_IP): return self.at(ip, token=token, body={"id": 1, "method": "ping"})[0]
+    def guess(self, times, ip=BAD_IP): return [self.ping("brg_agent_" + f"{n:043d}", ip) for n in range(times)]
+    def wait(self, answer): return answer[0], int(answer[1]["Retry-After"] or 0)
+    def strikes(self): return self.rows("SELECT workspace_id, agent, strikes FROM strikes ORDER BY agent")
+    def blocks(self): return self.rows("SELECT strikes, until - struck FROM blocks ORDER BY struck")
+    def ask(self, token, tool, **args):
+        """(status, headers that matter, body) of one call, with the key and the arguments as they are."""
+        got = self.b.http("POST", "/mcp", str(token), {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+        return got[0], sorted((k, v) for k, v in got[1].items() if k != "Date"), got[2]
+
+
+class BlockedAddresses(BlockCase):
+    def test_step_by_step_and_never_more_than_a_day(self):
+        for minutes in (15, 60, 1440, 1440, 1440):
+            self.assertEqual(self.guess(20), [401] * 20)
+            self.assertEqual(self.wait(self.at(self.BAD_IP, token=FAKE)), (429, minutes * 60))
+            self.time += minutes * 60 - 1
+            self.assertEqual(self.wait(self.at(self.BAD_IP, token=FAKE)), (429, 1))
+            self.time += 1
+        self.assertEqual(self.ping(FAKE), 401)
+        self.assertEqual(self.blocks(), [(5, 86_400)])
+
+    def test_below_the_threshold_nothing_happens(self):
+        for _ in range(3):
+            self.assertEqual(self.guess(19), [401] * 19)
+            self.time += 600  # a new window
+        self.assertEqual(self.blocks(), [])
+
+    def test_strikes_are_forgotten_after_quiet_days(self):
+        self.guess(20); self.time += 6 * 86_400; self.b.m.housekeeping()
+        self.guess(20); self.assertEqual(self.blocks(), [(2, 3600)])
+        self.time += 7 * 86_400 - 1; self.b.m.housekeeping()
+        self.assertEqual(self.blocks(), [])  # at most seven days, not a moment later
+        self.guess(20); self.assertEqual(self.blocks(), [(1, 900)])
+        self.time += 7 * 86_400              # without housekeeping as well
+        self.guess(20); self.assertEqual(self.blocks(), [(1, 900)])
+
+    def test_every_signal(self):
+        form = {"Content_Type": "application/x-www-form-urlencoded"}
+        bad = {"guesses": 20, "others": 100}
+        self.b.m.ADMIN_FAILURES = 10
+        self.b.m.LIMITS = self.b.m.Limits()
+        signals = (
+            ("guesses", lambda ip: self.at(ip, token=FAKE)), ("guesses", lambda ip: self.at(ip, token="nonsense")),
+            ("guesses", lambda ip: self.at(ip, Authorization="Basic abc")), ("guesses", lambda ip: self.at(ip, "GET", "/files/" + MISSING, FAKE)),
+            ("guesses", lambda ip: self.at(ip, "GET", "/owner/agents", FAKE_OWNER)), ("guesses", lambda ip: self.at(ip, "POST", "/owner/delete", FAKE_OWNER, {"name": "A"})),
+            ("guesses", lambda ip: self.at(ip, "POST", "/admin/workspaces", "wrong", {"name": "x"})),
+            ("guesses", lambda ip: self.at(ip, "POST", "/signup/confirm", None, urlencode({"token": "x" * 43, "name": "n", "agree": "test-1"}).encode(), **form)),
+            ("guesses", lambda ip: self.at(ip, "POST", "/signup/confirm", None, b"token=short", **form)),
+            ("others", lambda ip: self.at(ip)), ("others", lambda ip: self.at(ip, "GET", "/wp-login.php")), ("others", lambda ip: self.at(ip, "POST", "/x", None, b"{}")),
+            ("others", lambda ip: self.at(ip, "POST", "/admin/workspaces", None, b"{}")),
+            ("others", lambda ip: self.at(ip, "PUT", "/mcp")), ("others", lambda ip: self.at(ip, "POST", "/signup", None, b"email=" + b"a" * 5000, **form)),
+            ("others", lambda ip: self.at(ip, "POST", "/signup", None, b"\xff\xfe", **form)))
+        for n, (kind, signal) in enumerate(signals, 1):
+            with self.subTest(n):
+                ip = f"198.51.100.{n}"; self.b.m.LIMITS.recent.clear()
+                for _ in range(bad[kind]): self.assertNotIn("Retry-After", signal(ip)[1]); self.b.m.LIMITS.recent.clear()
+                self.assertEqual(self.wait(signal(ip)), (429, 900))
+        self.assertEqual(len(self.blocks()), len(signals))
+
+    def test_sign_up_limits(self):
+        self.b.m.BLOCK_BAD_REQUESTS = 20
+        ask = lambda n, email="a@example.com": self.at(self.BAD_IP, "POST", "/signup", None, urlencode({"email": email, "agree": "test-1"}).encode())
+        self.assertEqual([ask(n)[0] for n in range(5)], [200] * 5)
+        self.assertEqual([ask(n, "no address")[0] for n in range(30)], [400] * 30)  # a typing error is no attack
+        self.assertEqual(self.blocks(), [])
+        self.assertEqual([self.wait(ask(n)) for n in range(20)], [(429, 0)] * 20)
+        code, headers, page = ask(0)
+        self.assertEqual((code, headers["Retry-After"], headers["Content-Type"]), (429, "900", "text/html; charset=utf-8")); self.assertIn(b"Blocked for a while", page)
+
+    def test_what_clients_ask_by_themselves_is_not_counted(self):
+        for path in ("/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/favicon.ico", "/robots.txt",
+                     "/apple-touch-icon-precomposed.png", "/register"):
+            for _ in range(25): self.assertEqual(self.at(self.BAD_IP, "GET", path)[0], 404)
+        self.assertEqual((dict(self.guard.addresses), self.blocks()), ({}, []))
+
+    def test_blocked_requests_are_cheap_and_change_nothing(self):
+        self.guess(20); before, m, opened, real = self.rows("SELECT * FROM blocks"), self.b.m, [], self.b.m.connect
+        m.BLOCK_RECHECK = 3600; self.ping(None)
+        m.connect = lambda: opened.append(1) or real()
+        for path, token, most in (("/mcp", None, 0), ("/mcp", "nonsense", 0), ("/", None, 0), ("/signup", None, 0), ("/admin/workspaces", ADMIN, 0), ("/x", None, 0), ("/mcp", FAKE, 1),
+                                  ("/owner/delete", FAKE_OWNER, 1)):
+            del opened[:]
+            for method in ("POST", "GET"):
+                self.assertEqual(self.at(self.BAD_IP, method, path, token)[0], 429, path)
+            self.assertLessEqual(len(opened), 2 * most, path)
+        # The answer comes before a body that never arrives.
+        with self.b.open(f"POST /mcp HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {self.BAD_IP}\r\nContent-Length: 9000000\r\n\r\n") as s:
+            began = time.monotonic(); self.assertIn(b" 429 ", s.recv(100)); self.assertLess(time.monotonic() - began, 1)
+        m.connect = real
+        for _ in range(300): self.ping(FAKE)
+        self.assertEqual((self.rows("SELECT * FROM blocks"), dict(self.guard.addresses)), (before, {}))
+        # Nor do those that were let in just before it.
+        for _ in range(200): self.guard.stranger(before[0][0], m.GUESS)
+        self.assertEqual(self.rows("SELECT * FROM blocks"), before)
+
+    def test_many_at_once_are_one_strike(self):
+        """Or a burst would go through all the steps before the first block is seen."""
+        gate, codes = threading.Barrier(50), []
+        def one(): gate.wait(); codes.append(self.ping(FAKE))
+        threads = [threading.Thread(target=one) for _ in range(50)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual((len(codes), self.blocks()), (50, [(1, 900)])); self.assertEqual(self.ping(FAKE), 429)
+
+    def test_a_valid_key_works_from_a_blocked_address(self):
+        """An outsider can share the address of a workspace: an office, a mobile network, a host of agents."""
+        for n in range(8): self.b.add_agent(self.a, f"helper-{n}")
+        keys = list(self.a.agents.values()); self.assertEqual(len(keys), 10)
+        self.assertEqual(self.guess(5), [401] * 5)  # one of ten mistypes its key a few times
+        self.assertEqual([self.ping(k) for k in keys], [200] * 10); self.assertEqual(self.blocks(), [])
+        self.guess(20); self.assertEqual(self.ping(FAKE), 429)
+        self.assertEqual([self.ping(k) for k in keys], [200] * 10)
+        art = self.artifact(content_base64=b64(b"mine"))
+        self.assertEqual(self.at(self.BAD_IP, "GET", f"/files/{art['id']}", self.a)[2], b"mine")
+        self.assertEqual(self.at(self.BAD_IP, "GET", "/owner/agents", self.a.owner)[0], 200)
+        # A key opens only what needs a key: no guessing of links or of the admin token next to it.
+        for method, path in (("GET", "/"), ("GET", "/signup"), ("POST", "/signup/confirm"), ("POST", "/admin/workspaces"), ("GET", "/x"), ("GET", "/health")):
+            self.assertEqual(self.at(self.BAD_IP, method, path, self.a)[0], 429, path)
+
+    def test_an_outsider_cannot_touch_a_workspace(self):
+        """Everything that names A, without one of its keys."""
+        task, art = self.send(), self.artifact(content_base64=b64(b"x"))
+        wrong = self.a[:-4] + "0000"
+        for n in range(150):
+            ip = f"198.51.100.{n % 5 + 1}"
+            for call in (lambda: self.ping(wrong, ip), lambda: self.at(ip, "POST", "/owner/delete", wrong, {"name": "A"}),
+                         lambda: self.at(ip, "POST", "/admin/rotate-token", "wrong", {"workspace_id": self.a.id}), lambda: self.at(ip, "GET", f"/files/{art['id']}"),
+                         lambda: self.at(ip, "POST", "/signup", None, urlencode({"email": "a@example.com", "agree": "test-1"}).encode())): call()
+        for _ in range(4):
+            for _ in range(10): self.ask(self.other, "bridge_status", id=task["id"])
+            self.time += 3700
+        self.assertEqual(self.rows("SELECT name FROM workspaces WHERE suspended!=''"), [("B",)])
+        self.assertEqual([x for x in self.strikes() if x[0] == self.a.id] + self.rows("SELECT 1 FROM keys WHERE workspace_id=? AND blocked!=0", self.a.id), [])
+        self.b.m.LIMITS.recent.clear()
+        for key in self.a.agents.values(): self.assertEqual([self.ping(key, self.W_IP), self.ping(key, "198.51.100.1")], [200, 200])
+        self.assertEqual(self.b.owner(self.a.owner, "/owner/agents", method="GET")[0], 200)
+        self.assertEqual([e["tool"] for e in self.audit() if e["tool"] in ("block-key", "suspend", "unblock")], [])
+        self.assertEqual(self.b.tool(self.a, "bridge_status", id=task["id"])["task"]["status"], "open")
+
+    def test_a_forged_header_chooses_nobody(self):
+        victim = self.W_IP
+        for n in range(20): self.ping(FAKE, f"{victim}, {self.BAD_IP}")
+        self.assertEqual((self.ping(FAKE, victim), self.ping(FAKE)), (401, 429))
+        m, seen = self.b.m, lambda peer, given: self.b.m.H.source(type("R", (), {
+            "client_address": (peer, 1), "headers": email.message_from_string(f"X-Forwarded-For: {given}\n\n"), "_forwarded": m.H._forwarded})())
+        name = lambda ip: m.address_id(self.guard.salt, m.parse_ip(ip))
+        self.assertEqual(seen("127.0.0.1", victim), name(victim)); self.assertEqual(seen("172.17.0.1", victim), name(victim))
+        self.assertIsNone(seen("192.0.2.200", victim))  # past the proxy: the header is the client's own
+        self.assertEqual(sum("not through the proxy" in x for x in self.b.logged), 1)
+        for nothing in ("", "unknown", "127.0.0.1", "10.1.2.3", "::1", "fd00::1", "192.168.1.1, x"): self.assertIsNone(seen("127.0.0.1", nothing), nothing)
+        m.TRUST_PROXY = "off"
+        for peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "10.0.0.5"): self.assertIsNone(seen(peer, victim), peer)
+        self.assertEqual(seen("192.0.2.200", victim), name("192.0.2.200"))
+
+    def test_without_the_proxy_setting_nobody_is_blocked(self):
+        b = Bridge()
+        try:
+            self.assertEqual({b.http("POST", "/mcp", FAKE, {}, {"X-Forwarded-For": self.BAD_IP})[0] for _ in range(130)}, {401})
+            with contextlib.closing(sqlite3.connect(b.db)) as conn: self.assertEqual(conn.execute("SELECT * FROM blocks").fetchall(), [])
+            self.assertEqual(sum("no address is blocked" in x for x in b.logged), 1)
+        finally: b.close()
+
+    def test_one_customer_of_ipv6(self):
+        for n in range(20): self.ping(FAKE, f"2001:db8:0:{n:x}::{n + 1:x}")
+        self.assertEqual([self.ping(FAKE, x) for x in ("2001:db8:0:ff::1", "2001:db8:0:100::1", "2001:db8:1::1")], [429, 401, 401])
+        self.guess(20, "::ffff:198.51.100.20"); self.assertEqual([self.ping(FAKE, f"198.51.100.{n}") for n in (20, 21)], [429, 401])
+
+    def test_nothing_grows_without_end(self):
+        self.b.m.MAX_BLOCKS = 5
+        for n in range(30): self.ping(FAKE, f"198.51.100.{n}")
+        self.assertEqual(len(self.guard.addresses), 5)
+        for n in range(12): self.guess(20, f"203.0.113.{n}"); self.time += 1
+        self.assertEqual((len(self.blocks()), len(self.guard.blocked)), (5, 5))
+        self.assertEqual((self.ping(FAKE, "203.0.113.11"), self.ping(FAKE, "203.0.113.0")), (429, 401))  # the newest stay
+        self.time += 86_400; self.b.m.housekeeping()
+        self.assertEqual((dict(self.guard.addresses), self.guard.blocked), ({}, {}))
+
+    def test_a_wrong_clock_does_not_block_for_longer(self):
+        self.guess(20); self.time -= 30 * 86_400
+        self.assertEqual(self.ping(FAKE), 401); self.b.m.housekeeping(); self.assertEqual(self.blocks(), [])
+
+    def test_addresses_are_not_stored(self):
+        self.guess(20); self.guess(20, "2001:db8::7")
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn: conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        salt = self.b.m.read_salt(); self.assertRegex(salt, "^[0-9a-f]{64}$"); self.assertEqual(stat.S_IMODE(os.stat(self.b.m.SALT_FILE).st_mode), 0o600)
+        kept = b"".join(open_and_read(os.path.join(self.b.tmp.name, x)) for x in os.listdir(self.b.tmp.name) if x.startswith("t.db"))
+        for secret in ("198.51.100.7", "2001:db8", salt): self.assertNotIn(secret.encode(), kept)
+        ids = [x for x, in self.rows("SELECT id FROM blocks")]; self.assertEqual({len(x) for x in ids}, {64})
+        self.assertNotIn(self.b.m.token_hash("198.51.100.7/32"), ids)  # salted
+        everything = " ".join(self.b.logged) + str(self.b.m.list_blocks())
+        for secret in ("198.51.100.7", "2001:db8", FAKE, *ids): self.assertNotIn(secret, everything)
+        self.assertEqual(sum("an address is blocked for 15 minutes, strike 1: 20 wrong keys" in x for x in self.b.logged), 2)
+
+    def test_after_a_restart(self):
+        m = self.b.m; self.guess(20); again = m.Guard(); again.start(None)
+        m.GUARD = again; self.assertEqual(self.wait(self.at(self.BAD_IP)), (429, 900))
+        self.time += 900; self.guess(20); self.assertEqual(self.blocks(), [(2, 3600)])
+        os.unlink(m.SALT_FILE); again = m.Guard(); again.start(None)  # nothing can be matched any more
+        self.assertEqual((self.blocks(), again.blocked, again.salt == m.read_salt()), ([], {}, True))
+        m.SALT_FILE = os.path.join(self.b.tmp.name, "no", "salt"); again = m.Guard(); again.start(None)
+        self.assertTrue(any(x.startswith("ALERT") and "BRIDGE_BLOCK_SALT" in x for x in self.b.logged)); self.assertEqual(len(again.salt), 64)
+
+    def test_the_admin_token_and_the_allow_list(self):
+        make = lambda b, ip, token=ADMIN: b.http("POST", "/admin/workspaces", token, {"name": "x"}, {"X-Forwarded-For": ip})[0]
+        self.guess(20); self.assertEqual((make(self.b, self.BAD_IP), make(self.b, self.W_IP)), (429, 201))  # so a guesser is really stopped
+        b = Bridge({"BRIDGE_TRUST_PROXY": "on", "BRIDGE_BLOCK_ALLOW": "198.51.100.0/28, 2001:db8::/48"})
+        try:
+            for ip in (self.BAD_IP, "2001:db8:0:5::1"):
+                for _ in range(130): b.http("GET", "/x", None, None, {"X-Forwarded-For": ip}); make(b, ip, "wrong")
+                self.assertEqual(make(b, ip), 201)
+            self.assertEqual(dict(b.m.GUARD.addresses), {})
+            for _ in range(20): make(b, "198.51.100.77", "wrong")
+            self.assertEqual(make(b, "198.51.100.77"), 429)
+        finally: b.close()
+
+    def test_a_failure_does_not_change_the_answer(self):
+        def broken(*_): raise sqlite3.OperationalError("locked")
+        self.guard.block = broken; self.assertEqual(self.guess(45), [401] * 45)
+        self.assertTrue(any("OperationalError" in x for x in self.b.logged))
+
+
+class BlockedKeys(BlockCase):
+    def setUp(self):
+        super().setUp()
+        self.task, self.art = self.send(), self.artifact(content_base64=b64(b"x"))
+        self.post = self.b.tool(self.a, "bridge_post", channel="builds", from_="muse", body="x")["post"]
+        self.reply = self.b.tool(self.a, "bridge_reply", id=self.task["id"], from_="muse", body="x", status="open")["task"]["replies"][0]
+        self.own = self.send(self.other)
+        self.key = self.other.agents["muse"]
+    def counted(self): return {what: n for who, (_, seen) in self.guard.keys.items() if len(who) == 3 for what, n in seen.items()}
+    def probe(self, times, key=None): return [self.ask(key or self.key, "bridge_status", id=self.task["id"])[0] for _ in range(times)]
+    def forge(self, times, key=None, name="claude-code"): return [self.ask(key or self.key, "bridge_presence", **{"from": name})[0] for _ in range(times)]
+    def told(self, n):
+        until = time.monotonic() + 5
+        while len(self.b.mails) < n and time.monotonic() < until: time.sleep(0.01)
+        time.sleep(0.05); return self.b.mails
+
+    def calls(self):
+        """Every way to name an id, as a function of the id."""
+        own = self.own["id"]
+        return {"status": lambda x: self.ask(self.key, "bridge_status", id=x), "artifact": lambda x: self.ask(self.key, "bridge_get_artifact", id=x),
+                "reply": lambda x: self.ask(self.key, "bridge_reply", id=x, body="b", status="done"),
+                "attach": lambda x: self.ask(self.key, "bridge_reply", id=own, body="b", status="open", artifact_ids=[x]),
+                "for task": lambda x: self.ask(self.key, "bridge_send_artifact", to="muse", type="text", title="t", task_id=x),
+                "to": lambda x: self.ask(self.key, "bridge_send", to=x, title="t", body="b"),
+                "for": lambda x: self.ask(self.key, "bridge_inbox", **{"for": x}),
+                "file": lambda x: (lambda got: (got[0], sorted((k, v) for k, v in got[1].items() if k != "Date"), got[2]))(self.b.http("GET", "/files/" + x, self.key)),
+                "path": lambda x: self.b.http("GET", f"/files/{x}/{x}.png", self.key)[::2], "unknown tool": lambda x: self.ask(self.key, "bridge_read", id=x),
+                "unknown argument": lambda x: self.ask(self.key, "bridge_send", to="muse", workspace_id=x, id=x),
+                "ignored argument": lambda x: self.ask(self.key, "bridge_agents", workspace_id=x)}
+
+    def test_no_answer_says_whether_an_id_exists_elsewhere(self):
+        ids = (self.task["id"], self.art["id"], self.post["id"], self.reply.get("id") or self.rows("SELECT id FROM replies WHERE workspace_id=?", self.a.id)[0][0], self.a.id)
+        for name, call in self.calls().items():
+            nothing = call(MISSING)
+            for x in ids:
+                with self.subTest(name, id=x):
+                    self.guard.keys.clear()
+                    self.assertEqual(str(call(x)), str(nothing).replace(MISSING, x))
+                    self.assertEqual(self.counted(), {self.b.m.FOREIGN: 1})  # and it was noticed
+        self.assertEqual(self.strikes(), [])
+        # The audit log, which every agent reads, says the same as well.
+        said = {}
+        for e in self.audit(self.other, limit=100):
+            if e["outcome"] == "refused": said.setdefault(e["tool"], set()).add(json.dumps(e["detail"]))
+        for tool in ("bridge_status", "bridge_get_artifact", "file-download"): self.assertEqual(len(said[tool]), 1, said[tool])
+
+    def test_the_lookup_is_the_same_work(self):
+        m, lookups, real = self.b.m, [], self.b.m.elsewhere
+        def counting(conn, ws, ids): lookups.append(len(ids)); return real(conn, ws, ids)
+        m.elsewhere = counting
+        for call in list(self.calls().values())[:9]:
+            del lookups[:]; call(MISSING); call(self.task["id"]); self.assertEqual(lookups[0], lookups[1]); self.assertGreater(lookups[0], 0)
+        with contextlib.closing(m.connect()) as conn:
+            for row in conn.execute("EXPLAIN QUERY PLAN " + m.ELSEWHERE, {"id": MISSING, "ws": self.a.id}).fetchall(): self.assertNotRegex(row["detail"], "^SCAN (?!CONSTANT)")
+        self.ask(self.key, "bridge_status", id="x" * 9, more=[self.task["id"]] * 5000); self.assertEqual(lookups[-1], m.MAX_CHECKED)
+
+    def test_what_is_ordinary_is_not_counted(self):
+        me, own = self.key, self.own["id"]
+        self.ask(me, "bridge_send", to="claude-code", title=self.task["id"], body=self.task["id"], params={"id": self.a.id})
+        self.ask(me, "bridge_search", query=self.task["id"]); self.ask(me, "bridge_status", id=own, workspace_id=self.other.id)
+        self.ask(me, "bridge_presence", **{"from": "muse"}); self.ask(me, "bridge_presence", doing=7); self.ask(me, "bridge_nothing")
+        self.assertEqual(self.counted(), {})
+        self.ask(self.other.agents["claude-code"], "bridge_presence", **{"from": "Claude Code"})  # its own name, badly spelled
+        self.ask(me, "bridge_send", to="cursor", title=self.task["id"], body=self.a.id); self.ask(me, "bridge_inbox", **{"for": "claude-code"})
+        self.assertEqual(self.counted(), {self.b.m.MISS: 2})
+
+    def test_an_agent_of_that_name_elsewhere_means_nothing(self):
+        """Or whoever takes a common name would turn the typing errors of others into attacks."""
+        self.b.add_agent(self.a, "cursor")
+        self.ask(self.key, "bridge_send", to="cursor", title="t", body="b"); self.assertEqual(self.counted(), {self.b.m.MISS: 1})
+
+    def test_probing_ends_in_suspension(self):
+        m, mate = self.b.m, self.other.agents["claude-code"]
+        for minutes in (15, 60):
+            self.assertEqual(self.probe(10), [200] * 10)
+            code, headers, body = self.b.http("POST", "/mcp", self.key, {"id": 1, "method": "ping"})
+            self.assertEqual((code, headers["Retry-After"]), (429, str(minutes * 60))); self.assertIn(b"this key is blocked", body)
+            self.assertEqual(self.b.http("GET", f"/files/{MISSING}", self.key)[0], 429)
+            self.assertEqual(self.b.http("POST", "/mcp", mate, {"id": 1, "method": "ping"})[0], 200)  # only that key
+            agents = {x["name"]: x["blocked_until"] for x in self.b.owner(self.other.owner, "/owner/agents", method="GET")[1]["agents"]}
+            self.assertEqual((agents["claude-code"], agents["muse"]), ("", m.clock_text(int(self.time) + minutes * 60)))
+            self.time += minutes * 60
+        self.assertEqual(self.told(0), [])
+        self.probe(10)
+        for key in (self.key, mate): self.assertEqual(self.b.http("POST", "/mcp", key, {"id": 1, "method": "ping"})[0], 403)
+        self.assertEqual(self.b.http("GET", "/owner/agents", self.other.owner)[0], 403)
+        [(to, subject, text)] = self.told(1)
+        self.assertEqual((to, subject), ("B@example.com", "Your bridge workspace was suspended")); self.assertIn("https://bridge.example.com was suspended automatically", text)
+        for secret in ("brg_", self.task["id"], self.a.id, "@", "{"): self.assertNotIn(secret, text)
+        self.assertEqual([x["op"] for x in m.read_journal()[1] if x["ws"] == self.other.id], ["suspend"])
+        [seen] = m.list_blocks()["workspaces"]
+        self.assertEqual((seen["workspace_id"], bool(seen["suspended_since"]), seen["strikes"][0]["strikes"], seen["strikes"][0]["counted"]), (self.other.id, True, 3, {m.FOREIGN: 30}))
+        self.assertTrue(any(f"ALERT: workspace {self.other.id} is suspended by automatic blocking, strike 3: 30 ids of other workspaces" in x for x in self.b.logged))
+        self.time += 30 * 86_400; m.housekeeping(); self.assertEqual(len(m.list_blocks()["workspaces"]), 1)  # kept for the operator to judge
+        m.unsuspend_workspace(self.other.id)
+        self.assertEqual((self.strikes(), self.b.http("POST", "/mcp", self.key, {"id": 1, "method": "ping"})[0]), ([], 200))
+        log = [(e["kind"], e["agent"], e["tool"], e["detail"].get("strike") or e["detail"].get("strikes")) for e in self.audit(self.other, kind="admin")]
+        self.assertEqual(log[:5], [("admin", "", "unsuspend", None), ("admin", "", "unblock", None), ("admin", "", "suspend", 3), ("admin", "muse", "block-key", 3), ("admin", "muse", "block-key", 2)])
+        why = next(e["detail"] for e in self.audit(self.other, kind="admin") if e["tool"] == "suspend")
+        self.assertEqual((why["by"], why["signals"], why["reason"]), ("automatic blocking", 30, m.KEY_BLOCKED))
+        for secret in ("brg_", self.task["id"], self.a.id, m.FOREIGN): self.assertNotIn(secret, json.dumps(self.audit(self.other, limit=100)) + str(unzip(self.b.http("GET", "/owner/export", self.other.owner)[2])))
+        self.assertEqual(self.probe(10)[-1], 200); self.assertEqual(self.strikes(), [(self.other.id, "", 1)])  # from the first step again
+
+    def test_forged_senders_count_the_same(self):
+        for wait in (900, 3600): self.assertEqual(self.forge(11), [200] * 10 + [429]); self.time += wait
+        self.forge(5); self.probe(5)
+        self.assertEqual(self.rows("SELECT name FROM workspaces WHERE suspended!=''"), [("B",)])
+        self.assertEqual(self.b.m.list_blocks()["workspaces"][0]["strikes"][0]["counted"], {self.b.m.FORGED: 25, self.b.m.FOREIGN: 5})
+
+    def test_a_buggy_agent_is_never_suspended(self):
+        self.b.m.BLOCK_MISSES = 40; miss = lambda n: [self.ask(self.key, "bridge_status", id=MISSING)[0] for _ in range(n)]
+        for wait in (900, 3600, 3600, 3600): self.assertEqual(miss(41), [200] * 40 + [429]); self.assertEqual(self.wait(self.b.http("GET", "/mcp", self.key)), (429, wait)); self.time += wait
+        self.assertEqual((self.strikes(), self.told(0)), ([(self.other.id, "muse", 4)], []))
+        self.probe(10); self.assertEqual(self.wait(self.b.http("GET", "/mcp", self.key)), (429, 900))  # nor does it bring that closer
+        self.assertEqual(self.rows("SELECT name FROM workspaces WHERE suspended!=''"), [])
+        self.assertEqual({e["kind"] for e in self.audit(self.other.agents["claude-code"], limit=100) if e["tool"] == "block-key"}, {"admin", "call"})
+
+    def test_thresholds_as_they_are(self):
+        m = self.b.m
+        self.assertEqual((m.BLOCK_WINDOW, m.BLOCK_GUESSES, m.BLOCK_BAD_REQUESTS, m.BLOCK_PROBES, m.BLOCK_MISSES, m.BLOCK_STEPS, m.BLOCK_QUIET_DAYS), (10, 20, 100, 10, 200, (15, 60, 1440), 7))
+        for _ in range(199): self.ask(self.key, "bridge_status", id=MISSING)
+        self.assertEqual(self.strikes(), []); self.ask(self.key, "bridge_status", id=MISSING); self.assertEqual(self.strikes(), [(self.other.id, "muse", 1)])
+
+    def test_hammering_after_a_429(self):
+        self.b.m.RATE_LIMIT, self.b.m.BLOCK_MISSES = 5, 20; self.b.m.LIMITS.recent.clear()
+        codes = [self.b.http("POST", "/mcp", self.key, {"id": 1, "method": "ping"}) for _ in range(26)]
+        self.assertEqual([x[0] for x in codes], [200] * 5 + [429] * 21); self.assertEqual(self.wait(codes[-1]), (429, 900)); self.assertEqual(self.wait(codes[-2]), (429, 0))
+        self.assertEqual(self.strikes(), [(self.other.id, "muse", 1)])
+        self.b.m.LIMITS.recent.clear(); self.assertEqual(self.b.http("POST", "/mcp", self.other.agents["claude-code"], {"id": 1, "method": "ping"})[0], 200)
+
+    def test_the_owner_key_is_not_blocked_and_can_replace_the_other(self):
+        self.b.m.OWNER_RATE, self.b.m.BLOCK_MISSES = 5, 20
+        for _ in range(60): self.b.http("GET", "/owner/agents", self.other.owner)
+        for what in (self.b.m.FOREIGN, self.b.m.MISS) * 40: self.guard.agent(self.b.m.who_is(self.other.owner), what)
+        self.assertEqual(self.strikes(), []); self.b.m.LIMITS.recent.clear()
+        self.probe(10); new = self.b.owner(self.other.owner, "/owner/agents/replace", "muse")[1]["key"]
+        self.assertEqual([self.b.http("POST", "/mcp", k, {"id": 1, "method": "ping"})[0] for k in (self.key, new)], [401, 200])
+        self.probe(10, new); self.assertEqual(self.wait(self.b.http("GET", "/mcp", new)), (429, 3600))  # a new key does not begin again
+
+    def test_all_keys_together(self):
+        """Each stays below the limit for one."""
+        keys = [self.key, self.other.agents["claude-code"], *(self.b.add_agent(self.other, f"helper-{n}") for n in range(3))]
+        for key in keys[:4]: self.probe(7, key)
+        self.assertEqual(self.strikes(), []); self.probe(2, keys[4]); self.assertEqual(self.strikes(), [(self.other.id, "", 1)])
+        self.assertEqual([self.b.http("POST", "/mcp", k, {"id": 1, "method": "ping"})[0] for k in keys], [200] * 4 + [429])
+
+    def test_quiet_days(self):
+        self.probe(10); self.time += 900; self.probe(10); self.assertEqual(self.strikes(), [(self.other.id, "", 2)])
+        self.time += 7 * 86_400; self.probe(10); self.assertEqual(self.strikes(), [(self.other.id, "", 1)])
+        self.time += 7 * 86_400; self.b.m.housekeeping(); self.assertEqual(self.strikes(), [])
+
+    def test_requests_under_way_do_not_add_strikes(self):
+        m, record = self.b.m, self.b.m.who_is(self.key); self.probe(10)
+        for _ in range(35): self.guard.agent(record, m.FOREIGN)
+        self.assertEqual(self.strikes(), [(self.other.id, "", 1)])
+        # One that was waiting for its turn is refused as well.
+        real, states = m.who_is, [record]
+        m.who_is = lambda given: states.pop() if states else real(given)
+        self.assertEqual(self.b.http("POST", "/mcp", self.key, {"id": 1, "method": "ping"})[0], 429)
+
+    def test_if_the_journal_cannot_be_written(self):
+        """No suspension without its line, but the key stays blocked."""
+        for wait in (900, 3600): self.probe(10); self.time += wait
+        os.rename(self.b.m.JOURNAL, self.b.m.JOURNAL + ".away"); self.assertEqual(self.probe(10), [200] * 10)
+        self.assertEqual(self.wait(self.b.http("GET", "/mcp", self.key)), (429, 3600))
+        os.rename(self.b.m.JOURNAL + ".away", self.b.m.JOURNAL); self.time += 3600
+        self.probe(10); self.assertEqual(self.b.http("GET", "/mcp", self.key)[0], 403)
+
+    def test_an_operator_without_mail(self):
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn: conn.execute("UPDATE workspaces SET email=NULL")
+        for wait in (900, 3600, 0): self.probe(10); self.time += wait
+        self.assertEqual((self.b.http("GET", "/mcp", self.key)[0], self.told(0)), (403, []))
+
+    def test_operator_commands(self):
+        m = self.b.m; self.guess(20); self.guess(20, "2001:db8::1"); self.probe(10)
+        listed = m.list_blocks(); self.assertEqual((len(listed["addresses"]), listed["addresses"][0]["counted"]), (2, {m.GUESS: 20}))
+        self.assertEqual(listed["workspaces"][0]["keys_blocked_until"], {"muse": m.clock_text(int(self.time) + 900)})
+        m.unblock(self.BAD_IP); self.assertEqual((self.ping(FAKE), self.ping(FAKE, "2001:db8::1")), (401, 429))
+        m.unblock(m.list_blocks()["addresses"][0]["id"]); self.assertEqual(self.ping(FAKE, "2001:db8:0:9::"), 401)
+        m.unblock(self.other.id); self.assertEqual(self.probe(1), [200]); self.assertEqual(self.audit(self.other, kind="admin")[0]["tool"], "unblock")
+        self.assertEqual(m.list_blocks(), {"addresses": [], "workspaces": []})
+        for nothing in (self.BAD_IP, self.a.id, MISSING, "address-" + "0" * 12):
+            with self.assertRaises(m.ToolError): m.unblock(nothing)
+        with self.assertRaises(m.BadParams): m.unblock("everything")
+        self.assertTrue(any("the block of an address was lifted" in x for x in self.b.logged)); self.assertNotIn(self.BAD_IP, " ".join(self.b.logged))
+        self.guess(20); self.probe(10); self.assertEqual({k: v for k, v in m.clear_blocks().items() if k != "note"}, {"addresses": 1, "workspaces": 1})
+        self.assertEqual((self.ping(FAKE), self.probe(1), self.strikes(), self.blocks()), (401, [200], [], []))
+        for wait in (900, 3600, 0): self.probe(10); self.time += wait
+        with self.assertRaises(m.ToolError): m.unblock(self.other.id)
+        self.assertEqual(m.clear_blocks()["workspaces"], 0); self.assertEqual((len(self.strikes()), self.b.http("GET", "/mcp", self.key)[0]), (1, 403))
+
+    def test_a_whole_attack(self):
+        """Guessing keys, then probing with a key of its own; A goes on working all the time."""
+        works = lambda: self.assertEqual((self.ping(self.a, self.W_IP), self.b.tool(self.a, "bridge_status", id=self.task["id"])["task"]["status"]), (200, "open"))
+        self.assertEqual(self.guess(25), [401] * 20 + [429] * 5); works()
+        self.time += 900; self.assertEqual(self.guess(25), [401] * 20 + [429] * 5); works()
+        self.assertEqual(self.ping(self.key), 200)
+        got = []
+        for _ in range(3):
+            for call in list(self.calls().values()) * 2: got.append(call(self.task["id"])[0]); works()
+            self.time += 3600
+        self.assertEqual(got.count(429) + got.count(403) + 30, len(got))
+        self.assertEqual(self.rows("SELECT name FROM workspaces WHERE suspended!=''"), [("B",)])
+        self.assertEqual([x[:2] for x in self.told(1)], [("B@example.com", "Your bridge workspace was suspended")]); works()
+        self.assertEqual([x for x in self.strikes() if x[0] == self.a.id], [])
+
+
+class BlockingProcess(Process):
+    """The real program: a restart, the commands and the settings."""
+    def test_refuses_to_start(self):
+        for name, wrong in (("BRIDGE_BLOCK_GUESSES", "4"), ("BRIDGE_BLOCK_GUESSES", "many"), ("BRIDGE_BLOCK_BAD_REQUESTS", "0"), ("BRIDGE_BLOCK_PROBES", "1"), ("BRIDGE_BLOCK_MISSES", "5"),
+                            ("BRIDGE_BLOCK_WINDOW_MINUTES", "0"), ("BRIDGE_BLOCK_QUIET_DAYS", "8"), ("BRIDGE_BLOCK_STEPS", "15,60"), ("BRIDGE_BLOCK_STEPS", "60,15,1440"),
+                            ("BRIDGE_BLOCK_STEPS", "15,60,1441"), ("BRIDGE_BLOCK_STEPS", "0,1,2"), ("BRIDGE_BLOCK_ALLOW", "my-office")):
+            got = self.run_it(BRIDGE_ADMIN_TOKEN=ADMIN, **{name: wrong}); self.assertEqual(got.returncode, 1); self.assertIn(f"refusing to start: {name}", got.stderr)
+    def test_commands_and_real_server(self):
+        def ask(ip, path="/mcp", token=FAKE):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            conn.request("GET", path, headers={"Authorization": f"Bearer {token}", "X-Forwarded-For": ip})
+            try: return conn.getresponse().status
+            finally: conn.close()
+        @contextlib.contextmanager
+        def server(**env):
+            with open(os.path.join(self.tmp, "log"), "w") as out:
+                proc = subprocess.Popen([sys.executable, "-I", "-B", SERVER], env=self.env(BRIDGE_ADMIN_TOKEN=ADMIN, **env), stdout=out, stderr=out)
+            try:
+                until = time.monotonic() + 15
+                while time.monotonic() < until:
+                    with contextlib.suppress(OSError): ask("127.0.0.1", "/health"); break
+                    time.sleep(0.05)
+                yield lambda: open_and_read(os.path.join(self.tmp, "log")).decode()
+            finally: proc.terminate(); proc.wait(10)
+        on = {"BRIDGE_TRUST_PROXY": "on", "BRIDGE_BLOCK_GUESSES": "5"}
+        with server(**on) as said:
+            self.assertEqual([ask("198.51.100.7") for _ in range(6)], [401] * 5 + [429]); self.assertNotIn("BRIDGE_TRUST_PROXY", said())
+        with server(**on) as said:
+            self.assertEqual((ask("198.51.100.7"), ask("198.51.100.8")), (429, 401))
+            listed = json.loads(self.run_it("list-blocks").stdout)["addresses"]; self.assertEqual((len(listed), listed[0]["strikes"]), (1, 1))
+            done = self.run_it("unblock", "198.51.100.7"); self.assertEqual(done.returncode, 0); self.assertNotIn("198.51.100.7", done.stderr)
+            time.sleep(2.1); self.assertEqual(ask("198.51.100.7"), 401); self.assertIn("block of an address was lifted", said()); self.assertNotIn("198.51", said())
+            for wrong in (("unblock",), ("list-blocks", "x"), ("clear-blocks", "x")): self.assertIn("usage", self.run_it(*wrong).stderr)
+            self.assertEqual(json.loads(self.run_it("clear-blocks").stdout)["addresses"], 0)
+        with server() as said:
+            self.assertIn("BRIDGE_TRUST_PROXY is off: whoever comes through a proxy", said()); self.assertEqual({ask("198.51.100.7") for _ in range(30)}, {401})
 
 
 class Memory(Case):
@@ -2287,6 +2779,20 @@ class SignupOff(unittest.TestCase):
                     self.assertEqual(status, 503); self.assertIn(b"switched off", page)
                 self.assertEqual((b.mails, b.httpd.jobs.qsize()), ([], 0))
             finally: b.close()
+
+
+class Names(unittest.TestCase):
+    def test_no_name_of_the_module_is_used_twice(self):
+        """The tests put their own function in place of SENDER, so they would not
+        notice if something else took that name in the real server."""
+        with open(SERVER, encoding="utf-8") as f: body = ast.parse(f.read()).body
+        names = [n.name for n in body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
+        for node in body:
+            if isinstance(node, ast.Assign): names += [x.id for t in node.targets for x in ast.walk(t) if isinstance(x, ast.Name)]
+        self.assertEqual([x for x in set(names) if names.count(x) > 1], []); self.assertGreater(len(names), 200)
+        spec = importlib.util.spec_from_file_location("as_it_is", SERVER)
+        m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        self.assertIs(m.SENDER, m.send_with_resend)
 
 
 class Resend(unittest.TestCase):
