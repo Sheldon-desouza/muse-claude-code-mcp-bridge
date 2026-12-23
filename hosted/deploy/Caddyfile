@@ -1,0 +1,91 @@
+# Alternative reverse proxy. nginx.conf is the recommended one.
+#
+# STOCK CADDY HAS NO RATE LIMITER AND NO CONNECTION LIMIT PER CLIENT ADDRESS.
+# This file alone does not meet the server's requirement for one. If you use it,
+# you must also add the firewall connection limit in README-DEPLOY.md, and you
+# still have no limit on requests per address or per token.
+#
+# It also has no stricter limit on the sign-up pages, and no limit of one export
+# at a time per key; only the server's own apply.
+#
+# Needs Caddy 2.8 or newer. Not yet run: use "caddy validate" on the server.
+# Replace bridge.example.com. Certificates are obtained and renewed by Caddy.
+
+{
+	servers {
+		# No HTTP/3, so that only TCP 80 and 443 need to be open.
+		protocols h1 h2
+		max_header_size 32KB
+		timeouts {
+			read_header 10s
+			read_body 60s
+			# The server gives an export up to 10 minutes.
+			write 11m
+			idle 20s
+		}
+	}
+	# Error entries would otherwise hold the URI, which can carry a token.
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers delete
+			}
+		}
+	}
+}
+
+# No "log" directive below: Caddy then writes no access log.
+bridge.example.com {
+	# Admin routes are for the server itself only.
+	@admin path /admin /admin/*
+	respond @admin 403
+
+	# The server's own limit on a request body (MAX_BODY in server.py).
+	request_body {
+		max_size 12MB
+	}
+
+	header {
+		defer
+		Strict-Transport-Security "max-age=31536000"
+		Cache-Control "no-store"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	# The server reads the last address in X-Forwarded-For (BRIDGE_TRUST_PROXY=on),
+	# so it is overwritten, and the other address headers of a client removed.
+
+	# No response buffer here: an export is passed on as the client reads it, and
+	# Caddy writes no temporary file. The server gives it up to 10 minutes.
+	@export path /owner/export
+	reverse_proxy @export 127.0.0.1:8765 {
+		header_up X-Forwarded-For {remote_host}
+		header_up -X-Real-IP
+		header_up -Forwarded
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 90s
+			read_timeout 660s
+		}
+	}
+
+	# The server refuses a request without Content-Length (411), chunked ones
+	# included. Try a chunked request on the server before relying on the buffer.
+	reverse_proxy 127.0.0.1:8765 {
+		# Buffers are held in memory: large for a 1 GB machine under load.
+		request_buffers 13MB
+		response_buffers 9MB
+		header_up X-Forwarded-For {remote_host}
+		header_up -X-Real-IP
+		header_up -Forwarded
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 90s
+		}
+	}
+}

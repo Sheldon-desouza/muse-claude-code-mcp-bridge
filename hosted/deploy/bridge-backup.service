@@ -1,0 +1,20 @@
+[Unit]
+Description=Back up the hosted bridge
+
+[Service]
+Type=oneshot
+User=bridge
+Group=bridge
+EnvironmentFile=/etc/bridge/ops.env
+ExecStart=/usr/bin/bash /opt/bridge/hosted/deploy/backup.sh
+UMask=0077
+ReadWritePaths=/var/lib/bridge /var/backups/bridge
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+CapabilityBoundingSet=
+Nice=10
+IOSchedulingClass=idle

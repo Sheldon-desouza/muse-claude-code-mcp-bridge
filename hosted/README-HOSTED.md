@@ -10,7 +10,8 @@ read. Do not put it on the internet for other people yet: the list under
 A security review of the first v0.4.0 found thirteen problems, B-01 to B-13. A
 second review, of the fixes, found fifteen more, H-01 to H-15. This is where
 they stand. What was added since then, keys per agent, sign-up, export and
-deletion, has tests but has not had a review of its own yet.
+deletion, had a third review. The changes made in answer to it have tests but
+have not been reviewed again yet.
 
 ### Fixed after the first review
 
@@ -79,7 +80,9 @@ so that one cannot fill the disk for the others.
   refused and logged. Only the two agents of a task can reply to it or close
   it. See [Keys](#keys) for what a name does and does not say.
 - **H-06, no total limit on uploads in memory.** Request bodies over 64 KB may
-  take 96 MB together. After that large ones get a 503, small ones still pass.
+  take 48 MB together, counted as received. After that large ones get a 503,
+  small ones still pass. Working on a request takes up to about ten times its
+  size, so only four tool calls are worked on at once, of these one large one.
 - **H-07, names that sound like authority.** More names are refused, also when
   digits or letter pairs stand in for letters (`0wner`, `adrnin`), and so are
   capabilities that read like an approval. The kind of an agent is one of
@@ -148,16 +151,33 @@ so that one cannot fill the disk for the others.
   costs about 3 ms and is not counted towards the 20 seconds a minute, so one
   key retrying without pause can keep a processor core busy. The required
   proxy has to rate limit per key or per address.
-- **Someone with many addresses can block sign-up or take many places.** The
-  limits on sign-up count client addresses and email addresses, and there is no
-  other check that a person is real. Existing workspaces are not affected.
+- **Someone with many addresses can still block sign-up or take places.** This
+  was only reduced. A domain with a catch-all mailbox still gets 3 workspaces,
+  and many domains and networks can take the 10 new places of a day and use up
+  the 80 messages. There is no other check that a person is real.
+- **A stranger can still use up the sign-up messages of one mailbox.** Three
+  networks can use up its 5 a day. Forms of an address other than `+` and Gmail
+  dots are not recognised as the same mailbox.
+- **If the whole disk is lost, withdrawals since the last copy of the journal are
+  lost with it**, so deleted workspaces and withdrawn keys could return after a
+  restore.
+- **A key can be withdrawn without the owner asking for it, in one rare case:**
+  if the process stops after the journal line and before the database is saved,
+  the next start does what the line says, and the owner may need the operator.
+- **A suspended owner cannot export or delete.** The operator has to lift the
+  suspension, or delete the workspace.
+- **The owner's email address cannot be changed.**
+- **Memory use has not been measured on Linux.** See `deploy/README-DEPLOY.md`;
+  one measurement on macOS was above the limit set for the service.
+- **The proxy configurations have never been run.**
 - **A lost owner key needs the operator**, and so does a confirmation page that
   never arrived, because the key is only shown there. There is no way to get a
   new one by email.
 - **Sign-up does not say when a message could not be sent.** The page has to be
   the same for every address. The operator sees the failure in the server log.
-- **The counts per minute, hour and address are kept in memory**, so a restart
-  sets them to zero. Limits per day on keys and exports are in the database.
+- **The counts per minute, hour, address and mailbox are kept in memory**, so a
+  restart sets them to zero, the daily download count included. The daily limits
+  on keys, exports and new workspaces in all are in the database.
 - **An export is not a snapshot.** What changes while it runs can be in it or
   not. At most 8 exports run at a time, for 10 minutes each at most.
 - **Deletion does not reach backups.** They have to run out on their own
@@ -174,8 +194,9 @@ A hosted beta needs all of this:
 - backups of the database and the files, a restore that has been tried, and
   monitoring with an alert when the server is down. `deploy/` has scripts and
   instructions for these as well
-- a privacy page and terms of use, finished, checked and published, and links to
-  them on the sign-up page, which has none yet. `legal/` has drafts
+- a privacy page and terms of use, finished, checked and published, with their
+  addresses set in `PRIVACY_URL`, `TERMS_URL` and `TERMS_VERSION`. `legal/` has
+  drafts
 
 ## Keys
 
@@ -222,23 +243,41 @@ key of the agent.
 
 ## Sign-up
 
-Off unless `RESEND_API_KEY`, `SIGNUP_FROM_EMAIL` and `PUBLIC_BASE_URL` are all
-set. Then `/signup` has a form for an email address and a workspace name.
+Off unless `RESEND_API_KEY`, `SIGNUP_FROM_EMAIL`, `PUBLIC_BASE_URL`,
+`PRIVACY_URL`, `TERMS_URL` and `TERMS_VERSION` are all set. For a trial,
+`BRIDGE_SERVE_DRAFT_TERMS=on` takes the place of the last three and shows the
+drafts in `legal/` at `/privacy` and `/terms`.
 
-1. The server sends a link through [Resend](https://resend.com). The workspace
-   does not exist yet. The page is the same whether or not the address has a
-   workspace already, and it is sent before that is even looked up.
-2. The link opens a page with a button. Opening it changes nothing, because mail
-   programs open links by themselves. Pressing the button creates the workspace.
-   The link works once, for one hour, and only its hash is stored.
+1. `/signup` has a form for an email address and a box to tick: agreement to the
+   terms, with links to both pages and their version. The server sends a link
+   through [Resend](https://resend.com). The workspace does not exist yet. The
+   page is the same whether or not the address has a workspace already, and it is
+   sent before that is even looked up.
+2. The link opens a page that asks for the name of the workspace, with the box
+   again, so the name comes from whoever reads the mailbox. Opening the link
+   changes nothing, because mail programs open links by themselves. Pressing the
+   button creates the workspace. The link works once, for one hour, and only its
+   hash is stored.
 3. The next page shows the owner key, once.
 
-Limits: one workspace for each address, 5 requests an hour from one client
-address (an IPv6 /64 network counts as one), 5 messages a day to one email
-address, 60 requests an hour in total, and 100 open links. Sign-up closes when
-there are `BETA_WORKSPACE_CAP` workspaces, and opens again when one is deleted.
-That is checked again, under the lock of the database, when a link is confirmed.
-Workspaces that the operator makes count too, but are not held to the limit.
+The address as typed is stored with the workspace, with a simplified form of it
+(without capitals and without what follows a `+`; for Gmail without dots), the
+time of agreement and the version agreed to.
+
+Limits:
+
+- requests: 5 an hour and 10 a day per IPv4 address or IPv6 /56 network, 20 a day
+  per IPv4 /24 or IPv6 /48, 60 an hour in all, 100 open links
+- messages a day: 5 per mailbox, of which 2 asked for from one network; 10 per
+  mail domain, except large mail providers; 80 in all (`SIGNUP_MAILS_PER_DAY`)
+- new workspaces: 1 per mailbox; 3 per mail domain, except large providers; 3 a
+  day per network; 10 a day server-wide (`BETA_NEW_PER_DAY`)
+- sign-up closes at `BETA_WORKSPACE_CAP` workspaces, default 50, and opens again
+  when one is deleted. Workspaces that the operator makes count too, but are not
+  held to the limit
+
+If the mail service answers that there are too many messages, or fails 5 times in
+a row, mail stops for an hour and the log has a line starting with `ALERT`.
 
 Behind a proxy all requests come from the address of the proxy. Set
 `BRIDGE_TRUST_PROXY=on` there, so that the last address in `X-Forwarded-For`
@@ -251,7 +290,15 @@ server.
 
 All strangers together get 4 connections and 5 seconds of processor time a
 minute on these pages, and mail is sent by a thread of its own, so a slow mail
-service holds up other sign-ups and nothing else.
+service holds up other messages and nothing else.
+
+## Emails to the owner
+
+When email is set up, the owner of a workspace made by sign-up gets a short fixed
+message when, over HTTP, the owner key is replaced, an export starts or the
+workspace is deleted: at most 3 a day of each kind for one workspace, and 20 a
+day of each kind in all. Commands on the server send nothing. A message that
+cannot be sent does not stop the action.
 
 ## Export and deletion
 
@@ -262,7 +309,7 @@ the attached files under `files/`, and at the end `manifest.json` with the
 counts, the workspace and its email address. It never has a key or the hash of
 one. It is written while it is read, so it takes little memory. A download that
 was cut off does not open as a ZIP file. The limits are 10 a day and one at a
-time for each workspace, and 10 minutes.
+time for each workspace, 8 at once on the server, and 10 minutes each.
 
 ```bash
 curl -o workspace.zip localhost:8765/owner/export -H "Authorization: Bearer $OWNER"
@@ -277,19 +324,39 @@ curl -X POST localhost:8765/owner/delete \
 ```
 
 This removes the tasks, replies, posts, artifacts, files, agents, keys, tool
-policy, presence notes, audit log, the email address and any open sign-up for
-it, in one step for the database and then the files. The space in the database
-file is overwritten. The place is free for someone else at once.
+policy, presence notes, audit log and the email address, in one step for the
+database and then the files. The space in the database file is overwritten. The
+place is free for someone else at once. Backups made before still contain the
+workspace until they run out.
 
-What stays is the random id of the workspace and the time of the deletion, for
-at least 90 days, in the table `deletions`. The server uses it to finish removing
-files if it was stopped in between, and the operator can see from it what to
-delete again after restoring a backup. The server log also has the id. Backups
-made before still contain the workspace until they run out.
+What is stored about a person: the email address and its simplified form, with
+the workspace or, for about an hour, with an unused link. Client addresses and
+mailboxes are only counted, in memory, as salted hashes that mean nothing after a
+restart.
 
-What is stored about a person: the email address, with the workspace or for
-about an hour with an unused link. Client addresses are only counted, in memory,
-as a hash that means nothing after a restart, and for sign-up only.
+## Journal of withdrawals
+
+So that putting back a backup does not bring back what was removed, each
+deletion, key revocation, key replacement, suspension and unsuspension is also a
+line in a file outside the database (`BRIDGE_JOURNAL`). It holds random
+workspace ids, SHA-256 hashes of old and new random keys, times and the kind of
+action. No names, addresses or content. The line is written to disk before the
+database is saved; if it cannot be written, nothing is done. Lines older than 90
+days are removed, at a start or once a day.
+
+At each start, and once a day, the server applies the journal. It refuses to
+start if the journal is missing, belongs to another database, or the database was
+last used before the journal reaches back. `deploy/restore.md` has the steps.
+
+## Suspension
+
+The operator can suspend a workspace. Every key, the owner's too, then gets a 403
+that says so. Nothing is removed. The owner cannot export or delete until the
+suspension is lifted; the operator can delete the workspace.
+
+## Blocking
+
+Described once the blocking work lands.
 
 ## Tool policy: advice, not protection
 
@@ -353,12 +420,13 @@ Python standard library only, SQLite storage, MCP as JSON-RPC over
 Results have the shape of v0.3.2: an object with a `notice` first.
 
 What one workspace can keep: 10 agent names, 100 unfinished tasks per
-recipient, 2,000 tasks, 200 artifacts per recipient, 200 MB of files, 500 posts
-per channel, 5,000 routine audit entries, 1,000 policy changes and 1,000
+recipient, 2,000 tasks, 200 artifacts per recipient, 75 MB of artifacts, texts
+and files together (`BRIDGE_ARTIFACT_MB`), 500 posts per channel, 5,000 routine audit entries, 1,000 policy changes and 1,000
 changes of what agents declared. Unfinished tasks for an agent of the workspace
 are never removed; unfinished tasks for an agent that the owner removed can go
-when space is needed, except for `muse` and `claude-code`. Of the rest the oldest go first. Together that is at most
-about 300 MB of disk per workspace, so 50 workspaces need about 15 GB.
+when space is needed, except for `muse` and `claude-code`. Of the rest the oldest go first. Together that is an estimated
+133 MB of disk per workspace at most, so 50 workspaces need about 7 GB, before
+backups. A workspace can also download 1 GB a day, exports not counted.
 
 ## Run locally
 
@@ -369,15 +437,22 @@ python3 server.py                                   # 127.0.0.1:8765
 python3 server.py create-workspace "My workspace"   # owner key shown once
 python3 server.py rotate-token WORKSPACE_ID         # new owner key, old one stops
 python3 server.py reset-limits WORKSPACE_ID         # see below
+python3 server.py list-workspaces [EMAIL]           # ids, sizes, mail domain
+python3 server.py suspend-workspace WORKSPACE_ID    # refuse every key, keep data
+python3 server.py unsuspend-workspace WORKSPACE_ID
+python3 server.py delete-workspace WORKSPACE_ID     # cannot be undone
+python3 server.py apply-journal                     # as every start does
+python3 server.py new-journal                       # only if the journal is lost
 ```
 
 The commands work on the database file directly and need no token: whoever can
-write that file controls everything in it anyway. They need the same `BRIDGE_DB`
-as the server, and refuse to run if there is no database.
+write that file controls everything in it anyway. They need the same
+`BRIDGE_DB`, `BRIDGE_FILES` and `BRIDGE_JOURNAL` as the server, refuse to run if
+there is no database or journal, and send no email.
 
 `rotate-token` is also the help for a lost owner key. The agent keys stay as they
 are. To find the id of a workspace by its address:
-`sqlite3 bridge.db "SELECT id, name FROM workspaces WHERE email='you@example.com'"`.
+`python3 server.py list-workspaces you@example.com`.
 Make sure first that the person asking is the one who reads that mailbox.
 
 `reset-limits` is for a workspace that has used up its 1,000 policy changes or
@@ -400,16 +475,22 @@ curl -X POST localhost:8765/admin/rotate-token \
 | `BRIDGE_ADMIN_TOKEN` | Required, 32 characters or more. Creates workspaces. Never give it to an agent. |
 | `BRIDGE_HTTP_ROTATION` | `on` or `off`, default `off`. With `on` the admin token also replaces owner keys over HTTP, so whoever has it can get into every workspace whose id they know. |
 | `BRIDGE_DB`, `BRIDGE_FILES` | Database file and folder for attachments. Default: `bridge.db` and `files/` next to `server.py`. |
+| `BRIDGE_JOURNAL` | Journal of withdrawals. Default: `withdrawn.jsonl` next to the database; in production keep it in a folder of its own. |
+| `BRIDGE_ARTIFACT_MB` | Artifacts one workspace can keep, texts and files together: 10 to 10000, default 75. |
+| `BRIDGE_BACKUP_DAYS` | Days after which backups are gone, as the pages and messages say: 1 to 80, default 35. |
 | `BRIDGE_HOST`, `PORT` | Default: `127.0.0.1` and `8765`. |
 | `BRIDGE_RATE_LIMIT` | Requests per minute of the agents of one workspace, default 120. The owner has 30 more. |
 | `BRIDGE_TRUST_PROXY` | `on` or `off`, default `off`. With `on` the client address for sign-up is the last one in `X-Forwarded-For`. |
+| `PRIVACY_URL`, `TERMS_URL`, `TERMS_VERSION` | The pages people agree to (`https://`) and their version, stored with each workspace. |
+| `BRIDGE_SERVE_DRAFT_TERMS` | `on` or `off`, default `off`. Shows the drafts instead; the three settings above must then be empty. |
 | `RESEND_API_KEY` | For sending mail. A secret. |
 | `SIGNUP_FROM_EMAIL` | The sender, such as `Bridge <no-reply@example.com>`, from a domain that is set up in Resend. |
 | `PUBLIC_BASE_URL` | What people reach the server at, `https://` and the host without a path. Used in the links. |
 | `BETA_WORKSPACE_CAP` | Sign-up closes at this number of workspaces, default 50. |
+| `BETA_NEW_PER_DAY` | New workspaces by sign-up in 24 hours, default 10. |
+| `SIGNUP_MAILS_PER_DAY` | Sign-up messages in 24 hours, default 80. |
 
-Without all three of `RESEND_API_KEY`, `SIGNUP_FROM_EMAIL` and `PUBLIC_BASE_URL`
-sign-up is off. The server does not start with a value it cannot use.
+Without the settings listed under [Sign-up](#sign-up), sign-up is off. The server does not start with a value it cannot use.
 
 A database made before the keys per agent is not opened, start with a new file.
 
@@ -435,7 +516,8 @@ has examples.
 ## Not built
 
 Payments, a waitlist, user accounts with a password, several owners of one
-workspace, rights per agent, a new owner key by email, notifications, a web
+workspace, rights per agent, a new owner key by email, a change of email
+address, notifications beyond the three messages to owners, a web
 interface for the owner, several server processes, and what is left under
 "Before outside users".
 

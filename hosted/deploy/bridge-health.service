@@ -1,0 +1,15 @@
+[Unit]
+Description=Health check of the hosted bridge
+
+[Service]
+Type=oneshot
+User=bridge
+Group=bridge
+EnvironmentFile=/etc/bridge/ops.env
+ExecStart=/usr/bin/bash /opt/bridge/hosted/deploy/healthcheck.sh
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=

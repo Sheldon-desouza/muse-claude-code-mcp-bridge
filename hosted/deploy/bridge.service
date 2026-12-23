@@ -1,0 +1,60 @@
+[Unit]
+Description=Hosted agent bridge
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=bridge
+Group=bridge
+WorkingDirectory=/opt/bridge/hosted
+EnvironmentFile=/etc/bridge/env
+# -E -s: ignore PYTHON* variables and per-user packages. -B: the code is read only.
+ExecStart=/usr/bin/python3 -E -s -B /opt/bridge/hosted/server.py
+Restart=on-failure
+RestartSec=5
+
+# Data: the only places the server can write.
+# The journal of withdrawals has a folder of its own, so that putting back the
+# database never puts back an older journal with it.
+StateDirectory=bridge bridge-journal
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/bridge /var/lib/bridge-journal
+UMask=0077
+
+# Limits. The server serves 64 connections at once, each with a thread.
+# The memory limit is worked out in README-DEPLOY.md. The three settings make the C library give the
+# memory of a finished large request back to the system instead of keeping it.
+MemoryMax=700M
+Environment=MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072
+TasksMax=256
+LimitNOFILE=1024
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+# AF_NETLINK is needed to look up names for outgoing email.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
