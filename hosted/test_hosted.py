@@ -18,13 +18,14 @@ SERVER = os.path.join(HERE, "server.py")
 ADMIN = "test-only-admin-" + "x" * 32
 FAKE, FAKE_OWNER = "brg_agent_" + "x" * 43, "brg_owner_" + "x" * 43
 MAIL = {"RESEND_API_KEY": "test-only-mail-key", "SIGNUP_FROM_EMAIL": "Bridge <no-reply@example.com>",
-        "PUBLIC_BASE_URL": "https://bridge.example.com"}
+        "PUBLIC_BASE_URL": "https://bridge.example.com", "PRIVACY_URL": "https://example.com/privacy",
+        "TERMS_URL": "https://example.com/terms", "TERMS_VERSION": "test-1"}
 MISSING = "0123456789abcdef"  # a well-formed id that does not exist
 
 
 def clean_env(**extra):
     # Without the settings of this machine, a real mail key above all.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("BRIDGE_") and k not in {*MAIL, "PORT", "BETA_WORKSPACE_CAP"}}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BRIDGE_") and k not in {*MAIL, "PORT", "BETA_WORKSPACE_CAP", "BETA_NEW_PER_DAY", "SIGNUP_MAILS_PER_DAY"}}
     return {**env, **extra}
 
 class Team(str):
@@ -63,7 +64,9 @@ class Bridge:
         threading.Thread(target=self.httpd.serve_forever, args=(0.02,), daemon=True).start()
 
     def close(self):
-        self.httpd.shutdown(); self.httpd.server_close(); self.tmp.cleanup()
+        self.httpd.shutdown(); self.httpd.server_close()
+        self.httpd.mailer.join(15)  # it may still be writing to the database
+        self.tmp.cleanup()
 
     def http(self, method, path, token=None, body=None, headers=None):
         """(status, headers, body bytes)"""
@@ -145,6 +148,11 @@ class Case(unittest.TestCase):
         self.b = Bridge(self.ENV, **self.LIMITS)
         self.addCleanup(self.b.close)
         self.a, self.other = self.b.team("A"), self.b.team("B")
+    def idle(self):
+        """A request still counts for a moment after its answer has arrived, but not for long."""
+        until = time.monotonic() + 5
+        while self.b.m.LIMITS.active and time.monotonic() < until: time.sleep(0.005)
+        self.assertEqual(self.b.m.LIMITS.active, {})
     def rows(self, statement, *values):
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn: return conn.execute(statement, values).fetchall()
     def send(self, token=None, **extra):
@@ -456,9 +464,10 @@ class Isolation(Case):
         tables = r"\b(FROM|INTO|UPDATE)\s+(keys|agents|policies|tasks|replies|artifacts|posts|presence|audit)\b"
         # Finding out whose key it is cannot be limited to a workspace. It gives
         # nothing away without the key, and there is only this one.
-        login = "SELECT workspace_id, agent, hash FROM keys WHERE hash=?"
-        self.assertEqual(inspect.getsource(self.b.m).count(login), 1)
-        self.assertIn(login, inspect.getsource(self.b.m.who_is))
+        login = ("SELECT workspace_id, agent, hash, (SELECT suspended FROM workspaces WHERE id=workspace_id) "
+                 "FROM keys WHERE hash=?")
+        self.assertEqual(inspect.getsource(self.b.m).count("FROM keys WHERE hash=?"), 1)
+        self.assertIn("FROM keys WHERE hash=?", inspect.getsource(self.b.m.who_is))
         seen = 0
         for node in ast.walk(tree):
             if isinstance(node, ast.JoinedStr):
@@ -671,7 +680,7 @@ class Requests(Case):
                         s.settimeout(10)
             self.assertLess(time.monotonic() - started, 3.5, head)
         self.assertNotIn("error", self.b.rpc(self.a, "ping"))
-        self.assertEqual(self.b.m.LIMITS.active, {})
+        self.idle()
 
     def test_endless_headers(self):
         with self.b.open("GET /health HTTP/1.1\r\n") as s:
@@ -989,7 +998,7 @@ class Audit(Case):
 
 class Quotas(Case):
     """Ledger 6: one workspace cannot use up the space of the others."""
-    LIMITS = {"MAX_UNFINISHED": 3, "MAX_TASKS": 5, "MAX_ARTIFACTS": 3, "MAX_FILE_BYTES": 250, "MAX_POSTS": 4,
+    LIMITS = {"MAX_UNFINISHED": 3, "MAX_TASKS": 5, "MAX_ARTIFACTS": 3, "MAX_ARTIFACT_STORE": 9500, "MAX_POSTS": 4,
               "MAX_RECORD": 2000}
     def close(self, task):
         return self.b.tool(self.a, "bridge_reply", id=task["id"], from_="muse", body="ok", status="done")
@@ -1426,7 +1435,7 @@ class Export(Case):
         self.b.m.LIMITS.recent.clear()
         self.b.m.MAX_EXPORTS_PER_DAY = 2
         self.assertEqual([self.get()[0] for _ in range(3)], [200, 200, 429])
-        self.assertEqual(self.b.m.LIMITS.active, {})
+        self.idle()
 
     def test_it_stops_when_the_key_is_replaced(self):
         """And what arrived does not pass for a whole export."""
@@ -1513,8 +1522,8 @@ class Deletion(Case):
 
     def test_everything_is_gone_and_the_other_workspace_is_not(self):
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn:
-            conn.execute("UPDATE workspaces SET email='sesame@example.com' WHERE id=?", (self.a.id,))
-            conn.execute("INSERT INTO signups VALUES('x','sesame@example.com','n','9')")
+            conn.execute("UPDATE workspaces SET email='Sesame@example.com', mailbox='sesame@example.com' WHERE id=?", (self.a.id,))
+            conn.execute("INSERT INTO signups VALUES('x','sesame+1@example.com','sesame@example.com','9')")
             conn.execute("INSERT INTO signups VALUES('y','other@example.com','n','9')")
         theirs, audit = self.count(self.other.id), self.rows("SELECT COUNT(*) FROM audit WHERE workspace_id=?", self.other.id)
         self.assertEqual(os.listdir(self.folder), [self.files[self.a]["file"]])
@@ -1529,8 +1538,8 @@ class Deletion(Case):
         self.assertEqual((self.count(self.other.id), self.rows("SELECT COUNT(*) FROM audit WHERE workspace_id=?", self.other.id)), (theirs, audit))
         self.assertEqual(self.b.http("GET", f"/files/{self.files[self.other]['id']}", self.other)[2], b"Sesame-file")
         # What is kept: a random id and a time.
-        kept = self.rows("SELECT * FROM deletions")
-        self.assertEqual((len(kept), len(kept[0]), kept[0][0]), (1, 2, self.a.id))
+        with open(self.b.m.JOURNAL) as f: _, line = map(json.loads, f)
+        self.assertEqual((set(line), line["op"], line["ws"]), ({"id", "at", "op", "ws"}, "delete", self.a.id))
 
     def test_deleted_text_is_not_left_in_the_database_file(self):
         self.assertEqual(self.delete("B", self.other.owner)[0], 200)
@@ -1571,12 +1580,8 @@ class Deletion(Case):
         self.assertTrue(os.path.exists(self.folder))
         unknown = os.path.join(self.b.files, MISSING); os.mkdir(unknown)
         self.b.m.remove_folder = real
-        self.b.m.sweep_files()
+        self.assertEqual(self.b.m.apply_journal(), {"applied": {}, "folders_left": 0}); self.b.m.sweep_files()
         self.assertEqual((os.path.exists(self.folder), os.path.exists(unknown)), (False, True))
-        self.assertEqual(len(self.rows("SELECT * FROM deletions")), 1)
-        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn: conn.execute("UPDATE deletions SET at='2000'")
-        self.b.m.sweep_files()
-        self.assertEqual(self.rows("SELECT * FROM deletions"), [])
 
     def test_an_upload_under_way_leaves_nothing_behind(self):
         m, owner, real = self.b.m, self.b.m.who_is(self.a.owner), self.b.m.Workspace.prepare_artifact
@@ -1591,11 +1596,13 @@ class Deletion(Case):
         self.assertEqual(set(self.count(self.a.id).values()), {0})
 
 
-class Signup(Case):
-    """Beta ledger 2 to 4 and 6. Mail goes to self.b.mails."""
+class SignupCase(Case):
+    """Mail goes to self.b.mails."""
     # A request still counts for a moment after its answer has arrived, so tests
     # that send many in a row need more room than the real limit has.
-    ENV, LIMITS = MAIL, {"SIGNUPS_PER_ADDRESS": 1000, "MAX_PUBLIC_REQUESTS": 50}
+    ENV, LIMITS = MAIL, {"SIGNUPS_PER_NETWORK": 1000, "SIGNUPS_PER_NETWORK_DAY": 1000, "SIGNUPS_PER_RANGE": 1000,
+                         "MAILS_PER_MAILBOX_NETWORK": 5, "MAILS_PER_DOMAIN": 1000, "NEW_PER_NETWORK": 1000, "NEW_PER_DAY": 1000,
+                         "WORKSPACES_PER_DOMAIN": 1000, "MAX_PUBLIC_REQUESTS": 50}
     def setUp(self):
         super().setUp()
         self.handled, real = [], self.b.m.begin_signup
@@ -1605,25 +1612,29 @@ class Signup(Case):
         self.b.m.begin_signup = counted
     def post(self, path, headers=None, **fields):
         return self.b.http("POST", path, None, urlencode(fields).encode(), {"Content-Type": "application/x-www-form-urlencoded", **(headers or {})})
-    def ask(self, email="you@example.com", name="Mine", headers=None):
+    def ask(self, email="you@example.com", headers=None):
         """The answer, once the mail thread is done with it as well."""
         before = len(self.handled)
-        got = self.post("/signup", headers, email=email, name=name)
+        got = self.post("/signup", headers, email=email, agree="test-1")
         until = time.monotonic() + 5
         while got[0] == 200 and len(self.handled) == before and time.monotonic() < until: time.sleep(0.005)
         return got
     def token(self, mail=-1): return re.search(r"token=([A-Za-z0-9_-]{43})\n", self.b.mails[mail][2])[1]
-    def confirm(self, token): return self.post("/signup/confirm", token=token)
+    def confirm(self, token, name="Mine", headers=None):
+        return self.post("/signup/confirm", headers, token=token, name=name, agree="test-1")
     def key(self, page): return re.search(rb"brg_owner_[A-Za-z0-9_-]{43}", page)[0].decode()
     def workspaces(self): return self.rows("SELECT COUNT(*) FROM workspaces")[0][0]
 
+
+class Signup(SignupCase):
+    """Beta ledger 2 to 4 and 6."""
     def test_from_the_form_to_a_working_agent(self):
         status, headers, page = self.b.http("GET", "/signup")
         self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8"))
         self.assertIn("form-action 'self'", headers["Content-Security-Policy"]); self.assertIn(b'action="/signup"', page)
-        self.assertEqual(self.ask(" You@Example.com ", "Tom & <b>Co</b>")[0], 200)
+        self.assertEqual(self.ask(" You@Example.com ")[0], 200)
         (to, subject, body), = self.b.mails
-        self.assertEqual(to, "you@example.com")
+        self.assertEqual(to, "You@Example.com")
         self.assertIn(f"\nhttps://bridge.example.com/signup/confirm?token={self.token()}\n", body)
         self.assertEqual(self.workspaces(), 2)  # nothing yet
         # Mail programs open links by themselves. That changes nothing, however often.
@@ -1633,10 +1644,10 @@ class Signup(Case):
             self.assertEqual((status, headers["Cache-Control"], headers["Referrer-Policy"]), (200, "no-store", "no-referrer"))
             self.assertIn(b'<form method="post" action="/signup/confirm">', page); self.assertNotIn(b"brg_", page)
         self.assertEqual((self.rows("SELECT * FROM signups"), self.workspaces()), (state, 2))
-        status, headers, page = self.confirm(self.token())
+        status, headers, page = self.confirm(self.token(), "Tom & <b>Co</b>")
         self.assertEqual((status, headers["Cache-Control"], self.workspaces()), (200, "no-store", 3))
         self.assertIn(b"Tom &amp; &lt;b&gt;Co&lt;/b&gt;", page); self.assertNotIn(b"<b>", page)
-        self.assertEqual(self.rows("SELECT name, email FROM workspaces WHERE email IS NOT NULL"), [("Tom & <b>Co</b>", "you@example.com")])
+        self.assertEqual(self.rows("SELECT name, email FROM workspaces WHERE email IS NOT NULL"), [("Tom & <b>Co</b>", "You@Example.com")])
         self.assertEqual(self.rows("SELECT * FROM signups"), [])
         owner = self.key(page)
         team = self.b.team(made={"workspace_id": self.b.owner(owner, "/owner/agents", method="GET")[1]["workspace_id"], "name": "x", "owner_key": owner})
@@ -1663,7 +1674,7 @@ class Signup(Case):
     def test_one_link_cannot_be_used_twice_at_the_same_time(self):
         self.ask()
         made, token = [], self.token()
-        threads = [threading.Thread(target=lambda: made.append(self.b.m.confirm_signup(token))) for _ in range(12)]
+        threads = [threading.Thread(target=lambda: made.append(self.b.m.confirm_signup(token, "Mine", "test-1"))) for _ in range(12)]
         for t in threads: t.start()
         for t in threads: t.join()
         self.assertEqual((len([x for x in made if x]), len(made), self.workspaces()), (1, 12, 3))
@@ -1680,24 +1691,24 @@ class Signup(Case):
         real = self.b.m.begin_signup
         def held(*job): looked.set(); release.wait(10); return real(*job)
         self.b.m.begin_signup = held
-        for email in ("you@example.com", "third@example.com"): self.assertEqual(plain(self.post("/signup", email=email, name="x")), new)
+        for email in ("you@example.com", "third@example.com"): self.assertEqual(plain(self.post("/signup", email=email, agree="test-1")), new)
         self.assertTrue(looked.wait(5)); release.set()
-        used = inspect.getsource(self.b.m.H._signup) + inspect.getsource(self.b.m.H._full) + inspect.getsource(self.b.m.workspaces_full)
-        for table in ("email=", "signups WHERE"): self.assertNotIn(table, used)
+        used = inspect.getsource(self.b.m.H._signup) + inspect.getsource(self.b.m.H._closed) + inspect.getsource(self.b.m.workspaces_full) + inspect.getsource(self.b.m.day_full)
+        for table in ("email=", "mailbox", "signups WHERE"): self.assertNotIn(table, used)
 
     def test_one_workspace_for_each_address(self):
-        self.ask("you@example.com", "One"); self.ask("YOU@example.com", "Two")
+        self.ask("you@example.com"); self.ask("YOU+two@example.com")
         first, second = self.token(0), self.token(1)
-        self.assertEqual([self.confirm(t)[0] for t in (second, first)], [200, 410])
-        self.assertEqual(self.rows("SELECT name FROM workspaces WHERE email='you@example.com'"), [("Two",)])
+        self.assertEqual([self.confirm(t, n)[0] for t, n in ((second, "Two"), (first, "One"))], [200, 410])
+        self.assertEqual(self.rows("SELECT name, email FROM workspaces WHERE mailbox='you@example.com'"), [("Two", "YOU+two@example.com")])
         self.ask(); self.assertEqual(self.rows("SELECT * FROM signups"), [])
         # Also if the operator has given the address to a workspace by hand meanwhile.
         self.ask("hand@example.com")
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn:
-            conn.execute("UPDATE workspaces SET email='hand@example.com' WHERE id=?", (self.a.id,))
+            conn.execute("UPDATE workspaces SET mailbox='hand@example.com' WHERE id=?", (self.a.id,))
         self.assertEqual((self.confirm(self.token())[0], self.workspaces()), (410, 3))
         with self.assertRaises(sqlite3.IntegrityError), contextlib.closing(sqlite3.connect(self.b.db)) as conn:
-            conn.execute("INSERT INTO workspaces VALUES('x','x','you@example.com','x')")
+            conn.execute("INSERT INTO workspaces VALUES('x','x','x','you@example.com','x','','','')")
 
     def test_messages_to_one_address_are_limited_without_saying_so(self):
         answers = {self.ask()[::2] for _ in range(8)}
@@ -1709,7 +1720,6 @@ class Signup(Case):
                       "a@example.com b@example.com", "A <a@example.com>", "a@example.com\x00", '"a b"@example.com', "a@-example.com", "a..b@example.com",
                       "a@example..com", "a@\u0435xample.com", "\u212a@example.com", "a" * 65 + "@example.com", "a@" + "b" * 250 + ".com", "a@example.com%0aCc:x"):
             self.assertEqual(self.ask(email)[0], 400, email)
-        for name in ("", "  ", "x" * 101, "a\nb", "a\x00", "a\u202eb"): self.assertEqual(self.ask(name=name)[0], 400, name)
         for body in (b"", b"email=a%40example.com", b"\xff", b"email=%ff&name=x", b"&".join([b"a=b"] * 50),
                      b"email=a%40example.com&email=b%40example.com&name=x"):
             status, _, page = self.b.http("POST", "/signup", None, body)
@@ -1717,9 +1727,16 @@ class Signup(Case):
         self.assertEqual(self.b.http("POST", "/signup", None, b"x" * 5000)[0], 413)
         self.assertEqual((self.b.mails, self.rows("SELECT * FROM signups")), ([], []))
         for email in ("first.last+tag@mail.example.co.uk", "x@xn--bcher-kva.example"): self.assertEqual(self.ask(email)[0], 200)
+        # The name is asked for by the link, which a wrong one does not use up.
+        for name in ("", "  ", "x" * 101, "a\nb", "a\x00", "a\u202eb"):
+            status, _, page = self.confirm(self.token(), name)
+            self.assertEqual(status, 400, name); self.assertIn(self.token().encode(), page)
+        self.assertEqual(self.confirm(self.token())[0], 200)
 
     def test_nothing_from_the_form_is_in_the_message(self):
-        self.ask(name="Buy now at evil.example")
+        self.assertEqual(self.post("/signup", email="you@example.com", agree="test-1", name="Buy now at evil.example", subject="evil")[0], 200)
+        until = time.monotonic() + 5
+        while not self.b.mails and time.monotonic() < until: time.sleep(0.01)
         self.assertNotIn("evil", " ".join(self.b.mails[0])); self.assertNotIn("\n", self.b.mails[0][1])
 
     def test_pages_escape_what_they_repeat(self):
@@ -1730,7 +1747,7 @@ class Signup(Case):
         self.assertIn(b"&lt;script&gt;&#x27;&quot;&amp;", page); self.assertNotIn(b"<script", page); self.assertNotIn(b"<x>", page)
 
     def test_requests_from_one_address_are_limited(self):
-        self.b.m.SIGNUPS_PER_ADDRESS = 2
+        self.b.m.SIGNUPS_PER_NETWORK = 2
         ask = lambda n, header=None: self.ask(f"u{n}@example.com", headers=header and {"X-Forwarded-For": header})[0]
         # A header that anybody can write does not count, unless the setting says so.
         self.assertEqual([ask(n, f"192.0.2.{n}") for n in range(3)], [200, 200, 429])
@@ -1740,7 +1757,7 @@ class Signup(Case):
         self.assertEqual([ask(n, f"192.0.2.{n}, 198.51.100.1") for n in range(3)], [200, 200, 429])
         self.assertEqual(ask(4, "198.51.100.1, 198.51.100.2"), 200)
         # One IPv6 network is one address, and what is not an address is one as well.
-        self.assertEqual([ask(n, f"2001:db8:0:1::{n}") for n in range(3)] + [ask(3, "2001:db8:0:2::1")], [200, 200, 429, 200])
+        self.assertEqual([ask(n, f"2001:db8:0:1::{n}") for n in range(3)] + [ask(3, "2001:db8:0:2::1"), ask(3, "2001:db8:0:100::1")], [200, 200, 429, 429, 200])
         self.assertEqual([ask(n, x) for n, x in enumerate((None, "x", "'; --"))], [200, 200, 429])
         self.assertEqual(ask(5, "::ffff:198.51.100.1"), 429)
         # Refused requests leave nothing in the tables.
@@ -1762,7 +1779,7 @@ class Signup(Case):
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn:
             conn.execute("INSERT INTO signups VALUES('x','a@example.com','n','2000')"); conn.execute("INSERT INTO signups VALUES('y','b@example.com','n','9')")
         self.b.m.PRUNE_SECONDS = 0.05
-        self.b.httpd.jobs.put(("c@example.com", "n"))  # wakes the thread, which then uses the shorter time
+        self.b.httpd.jobs.put(("sign-up", "c@example.com", "n"))  # wakes the thread, which then uses the shorter time
         until = time.monotonic() + 5
         while len(self.b.mails) < 1 and time.monotonic() < until: time.sleep(0.01)
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn: conn.execute("UPDATE signups SET expires='2000' WHERE email='b@example.com'")
@@ -1791,7 +1808,7 @@ class Signup(Case):
         for n in range(12): self.ask(f"u{n}@example.com")
         self.b.m.WORKSPACE_CAP, made = 5, []
         def work(token):
-            try: made.append(self.b.m.confirm_signup(token))
+            try: made.append(self.b.m.confirm_signup(token, "Mine", "test-1"))
             except self.b.m.ToolError: made.append(None)
         threads = [threading.Thread(target=work, args=(self.token(n),)) for n in range(12)]
         for t in threads: t.start()
@@ -1803,7 +1820,7 @@ class Signup(Case):
         self.ask(); self.b.m.WORKSPACE_CAP = 3
         with contextlib.closing(sqlite3.connect(self.b.db, isolation_level=None)) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("INSERT INTO workspaces VALUES('x','x',NULL,'x')")
+            conn.execute("INSERT INTO workspaces VALUES('x','x',NULL,NULL,'x','','','')")
             got = []
             t = threading.Thread(target=lambda: got.append(self.confirm(self.token())[0])); t.start()
             time.sleep(0.4); self.assertEqual(got, [])
@@ -1813,7 +1830,7 @@ class Signup(Case):
     def test_a_deleted_address_can_sign_up_again(self):
         self.ask(); owner = self.key(self.confirm(self.token())[2])
         self.assertEqual(self.b.owner(owner, "/owner/delete", "Mine")[0], 200)
-        self.assertNotIn("you@example.com", str(self.rows("SELECT * FROM workspaces") + self.rows("SELECT * FROM signups") + self.rows("SELECT * FROM deletions")))
+        self.assertNotIn("you@example.com", str(self.rows("SELECT * FROM workspaces") + self.rows("SELECT * FROM signups")) + open(self.b.m.JOURNAL).read())
         self.ask(); self.assertEqual(self.confirm(self.token())[0], 200)
 
     def test_a_message_that_is_not_sent_makes_nothing(self):
@@ -1839,11 +1856,11 @@ class Signup(Case):
         def slow(*mail): started.set(); release.wait(10)
         self.b.m.SENDER = slow
         began = time.monotonic()
-        self.assertEqual(self.post("/signup", email="a@example.com", name="x")[0], 200)
+        self.assertEqual(self.post("/signup", email="a@example.com", agree="test-1")[0], 200)
         self.assertTrue(started.wait(5))
         self.send(); self.send(self.other)
         # Behind it there is a short queue, and after that a plain answer.
-        codes = [self.post("/signup", email=f"u{n}@example.com", name="x")[0] for n in range(22)]
+        codes = [self.post("/signup", email=f"u{n}@example.com", agree="test-1")[0] for n in range(22)]
         self.assertEqual(codes, [200] * 20 + [503] * 2)
         self.assertLess(time.monotonic() - began, 5)
         release.set()
@@ -1871,7 +1888,392 @@ class Signup(Case):
             self.assertEqual(self.post("/signup/confirm", {"Sec-Fetch-Site": site}, token=self.token())[0], 403)
         self.assertEqual((len(self.b.mails), self.workspaces()), (1, 2))
         self.assertEqual(self.b.http("GET", "/signup", headers={"Sec-Fetch-Site": "cross-site"})[0], 200)
-        self.assertEqual(self.post("/signup/confirm", {"Sec-Fetch-Site": "same-origin"}, token=self.token())[0], 200)
+        self.assertEqual(self.confirm(self.token(), headers={"Sec-Fetch-Site": "same-origin"})[0], 200)
+
+
+class SignupLimits(SignupCase):
+    """Security review 3, S3-01, S3-04, S3-07, S3-10: with the limits as they are."""
+    ENV, LIMITS = {**MAIL, "BRIDGE_TRUST_PROXY": "on"}, {"MAX_PUBLIC_REQUESTS": 50}
+    def from_(self, ip): return {"X-Forwarded-For": ip}
+    def join(self, email, ip, name="Mine"):
+        """Status of the confirmation, or None without a message."""
+        sent = len(self.b.mails)
+        self.ask(email, self.from_(ip))
+        return self.confirm(self.token(), name, self.from_(ip))[0] if len(self.b.mails) > sent else None
+
+    def test_forms_of_an_address(self):
+        m = self.b.m
+        for given, one in (("You+tag@Example.com", "you@example.com"), ("a.b+c+d@GMAIL.com", "ab@gmail.com"), ("a.b@googlemail.com", "ab@gmail.com"),
+                           ("a.b@example.com", "a.b@example.com"), ("+x@example.com", "@example.com")):
+            self.assertEqual(m.mailbox_of(given), one)
+        for mailbox, group in (("a@x.y.example.com", "example.com"), ("a@x.example.co.uk", "example.co.uk"), ("a@co.uk", "co.uk"),
+                               ("a@gmail.com", ""), ("a@mail.example.de", "example.de")):
+            self.assertEqual(m.mail_group(mailbox), group)
+
+    def test_one_mailbox_gets_one_workspace_and_two_messages(self):
+        """S3-01 and S3-04, as in the review: one mailbox, 60 variants, 12 networks of a /56."""
+        for n in range(60): self.ask(f"attacker+{n}@example.com", self.from_(f"2001:db8:0:{n // 5:x}::1"))
+        self.assertEqual(len(self.b.mails), 2)
+        self.assertEqual([self.confirm(self.token(n))[0] for n in range(2)], [200, 410])
+        # From other networks as well there are five messages a day in all.
+        for n in range(20): self.ask(f"victim+{n}@example.org", self.from_(f"203.0.{n}.1"))
+        self.assertEqual(sum("victim" in to for to, *_ in self.b.mails), 5)
+        self.assertEqual(self.workspaces(), 3)
+
+    def test_requests_are_counted_by_network_and_range(self):
+        ask = lambda n, ip: self.ask(f"u{n}@d{n}.example", self.from_(ip))[0]
+        self.assertEqual([ask(n, f"2001:db8:0:{n:x}::1") for n in range(6)], [200] * 5 + [429])
+        self.b.m.LIMITS.recent.pop(("sign-up", self.b.m.private("2001:db8::/56")))  # an hour later
+        self.assertEqual([ask(n, "2001:db8::1") for n in range(6)], [200] * 5 + [429])
+        self.b.m.LIMITS.recent.pop(("sign-up", self.b.m.private("2001:db8::/56")))
+        self.assertIn(b"tomorrow", self.ask("x@x.example", self.from_("2001:db8::1"))[2])
+        self.assertEqual([ask(n, f"2001:db8:0:{n}00::1") for n in range(1, 12)], [200] * 10 + [429])  # the /48
+        self.assertEqual([ask(n, f"192.0.2.{n}") for n in range(21)], [200] * 20 + [429])            # the /24
+
+    def test_workspaces_per_domain_network_and_day(self):
+        self.assertEqual([self.join(f"u{n}@m{n}.example.com", f"192.0.{n}.1") for n in range(4)], [200] * 3 + [None])
+        self.assertEqual([self.join(f"user{n}@gmail.com", f"198.51.{n}.1") for n in range(3)], [200] * 3)
+        self.assertEqual([self.join(f"v{n}@v{n}.example", "203.0.113.1") for n in range(4)], [200] * 3 + [503])
+        self.assertEqual((self.join("last@last.example", "203.0.114.1"), self.workspaces()), (200, 2 + 10))
+        status, _, page = self.b.http("GET", "/signup", headers=self.from_("192.0.2.99"))
+        self.assertEqual(status, 503); self.assertIn(b"for today", page)
+        # Neither a deletion nor a restart gives the places of the day back.
+        self.assertEqual(self.b.owner(self.other.owner, "/owner/delete", "B")[0], 200)
+        self.b.m.LIMITS = self.b.m.Limits(); self.b.m.housekeeping()
+        self.assertEqual(self.b.http("GET", "/signup")[0], 503)
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn: conn.execute("UPDATE made SET at='2000'")
+        self.b.m.housekeeping()
+        self.assertEqual((self.b.http("GET", "/signup")[0], self.rows("SELECT * FROM made")), (200, []))
+
+    def test_the_limits_are_checked_again_by_the_link(self):
+        for n in range(4): self.ask(f"u{n}@example.com", self.from_(f"192.0.{n}.1"))
+        self.assertEqual([self.confirm(self.token(n), headers=self.from_(f"192.0.{n}.1"))[0] for n in range(4)], [200] * 3 + [503])
+        self.ask("late@late.example", self.from_("192.0.9.1")); self.b.m.NEW_PER_DAY = 3
+        status, _, page = self.confirm(self.token(), headers=self.from_("192.0.9.1"))
+        self.assertEqual(status, 503); self.assertIn(b"for today", page)
+
+    def test_unconfirmed_requests_hold_no_places(self):
+        self.b.m.WORKSPACE_CAP = 3
+        for n in range(20): self.ask(f"u{n}@d{n}.example", self.from_(f"192.0.{n}.1"))
+        self.assertEqual(self.join("honest@example.org", "198.51.100.7"), 200)
+
+    def test_messages_per_domain_and_day(self):
+        for n in range(12): self.ask(f"u{n}@example.com", self.from_(f"192.0.{n}.1"))
+        self.assertEqual(len(self.b.mails), 10)
+        self.b.m.MAILS_PER_DAY = 12
+        for n in range(4): self.ask(f"u{n}@d{n}.example", self.from_(f"198.51.{n}.1"))
+        self.assertEqual(len(self.b.mails), 12); self.assertIn("ALERT: all messages of the day", " ".join(self.b.logged))
+
+    def test_a_mail_service_that_refuses_is_left_alone(self):
+        tried = []
+        def broken(code):
+            def send(*mail): tried.append(mail); raise urllib.error.HTTPError("https://x", code, "no", {}, None)
+            return send
+        self.b.m.SENDER = broken(500)
+        for n in range(4): self.ask(f"u{n}@d{n}.example", self.from_(f"192.0.{n}.1"))
+        self.assertFalse(self.b.m.mail_paused())
+        self.ask("u5@d5.example", self.from_("192.0.5.1"))
+        self.assertTrue(self.b.m.mail_paused()); self.assertEqual(self.rows("SELECT * FROM signups"), [])
+        self.assertIn(b"busy", self.ask("u6@d6.example", self.from_("192.0.6.1"))[2]); self.assertEqual(len(tried), 5)
+        self.b.m.Mail.paused = 0; self.b.m.SENDER = broken(429)
+        self.ask("u7@d7.example", self.from_("192.0.7.1")); self.assertTrue(self.b.m.mail_paused())
+
+    def test_the_owner_is_told(self):
+        """S3-10."""
+        self.join("Owner+b@example.com", "192.0.2.1", "Mine"); self.b.mails.clear()
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn: hashed = conn.execute("SELECT hash FROM keys JOIN workspaces ON id=workspace_id WHERE email IS NOT NULL").fetchone()[0]
+        key = self.b.m.Key(self.rows("SELECT id FROM workspaces WHERE email IS NOT NULL")[0][0], "", hashed, "")
+        owner = self.b.m.rotate_token(key.ws)["owner_key"]  # by the operator, on the server: no message
+        def told(n):
+            until = time.monotonic() + 5
+            while len(self.b.mails) < n and time.monotonic() < until: time.sleep(0.01)
+            time.sleep(0.05); return [(to, subject) for to, subject, _ in self.b.mails]
+        self.assertEqual(self.b.owner(owner, "/owner/agents", "muse")[0], 201); self.assertEqual(told(0), [])
+        self.assertEqual(self.b.http("GET", "/owner/export", owner)[0], 200)
+        for _ in range(5): owner = self.b.http("POST", "/rotate-token", owner, b"")[2]; owner = json.loads(owner)["owner_key"]
+        self.assertEqual(self.b.owner(owner, "/owner/delete", "Wrong")[0], 400)
+        self.assertEqual(self.b.owner(owner, "/owner/delete", "Mine")[0], 200)
+        got = told(5); self.assertEqual({to for to, _ in got}, {"Owner+b@example.com"})
+        self.assertEqual([next(w for w in ("exported", "replaced", "deleted") if w in subject) for _, subject in got], ["exported"] + ["replaced"] * 3 + ["deleted"])
+        for _, _, body in self.b.mails: self.assertNotIn("Mine", body); self.assertNotIn("{", body); self.assertNotIn("brg_", body)
+        # A workspace without an address has nobody to tell.
+        self.assertEqual(self.b.owner(self.a.owner, "/owner/delete", "A")[0], 200); self.assertEqual(len(told(5)), 5)
+
+    def test_agreement(self):
+        """Ledger 21."""
+        page = self.b.http("GET", "/signup")[2]
+        for part in (b'href="https://example.com/terms"', b'href="https://example.com/privacy"', b'type="checkbox" name="agree" value="test-1" required', b"35 days"):
+            self.assertIn(part, page)
+        for agree in ({}, {"agree": "on"}, {"agree": "test-0"}):
+            status, _, page = self.post("/signup", self.from_("192.0.2.1"), email="a@example.com", **agree)
+            self.assertEqual(status, 400); self.assertIn(b"tick the box", page)
+        self.ask("a@example.com", self.from_("192.0.2.1")); self.assertIn("at most 35 days", self.b.mails[0][2])
+        status, _, page = self.post("/signup/confirm", self.from_("192.0.2.1"), token=self.token(), name="x")
+        self.assertEqual((status, self.workspaces()), (400, 2)); self.assertIn(b"checkbox", page)
+        self.assertEqual(self.confirm(self.token())[0], 200)
+        (agreed, created, terms), = self.rows("SELECT agreed, created, terms FROM workspaces WHERE email IS NOT NULL")
+        self.assertEqual((agreed, terms), (created, "test-1"))
+        for path in ("/privacy", "/terms"): self.assertEqual(self.b.http("GET", path)[0], 404)
+
+    def test_drafts_are_only_shown_when_asked_for(self):
+        env = {k: v for k, v in MAIL.items() if k not in ("PRIVACY_URL", "TERMS_URL", "TERMS_VERSION")}
+        b = Bridge({**env, "BRIDGE_SERVE_DRAFT_TERMS": "on"})
+        try:
+            self.assertRegex(b.m.agreement()[2], r"^draft-[0-9a-f]{12}$")
+            self.assertIn(b'href="/terms"', b.http("GET", "/signup")[2])
+            for path in ("/privacy", "/terms"):
+                status, headers, page = b.http("GET", path)
+                self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8")); self.assertIn(b"DRAFT", page)
+        finally: b.close()
+
+
+class Journal(Case):
+    """Ledger 16, S3-03: a backup that is put back does not bring anything back."""
+    ENV = MAIL
+    def backup(self):
+        """As deploy/backup.sh does it."""
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, contextlib.closing(sqlite3.connect(self.b.db + ".bak")) as copy:
+            conn.backup(copy); copy.execute("PRAGMA journal_mode=DELETE")
+        self.saved = {ws.id: {n: open(os.path.join(self.b.files, ws.id, n), "rb").read() for n in os.listdir(os.path.join(self.b.files, ws.id))}
+                      for ws in (self.a, self.other) if os.path.isdir(os.path.join(self.b.files, ws.id))}
+    def restore(self):
+        for end in ("", "-wal", "-shm"):
+            with contextlib.suppress(FileNotFoundError): os.unlink(self.b.db + end)
+        os.rename(self.b.db + ".bak", self.b.db)
+        for ws, files in self.saved.items():
+            os.makedirs(os.path.join(self.b.files, ws), exist_ok=True)
+            for name, raw in files.items():
+                with open(os.path.join(self.b.files, ws, name), "wb") as f: f.write(raw)
+    def start(self): return self.b.m.init_db() or self.b.m.apply_journal()
+    def ping(self, key): return self.b.http("POST", "/mcp", key, {"id": 1, "method": "ping"})[0]
+    def journal(self):
+        with open(self.b.m.JOURNAL) as f: return [json.loads(x) for x in f]
+
+    def test_the_full_cycle(self):
+        self.artifact(self.other, content_base64=b64(b"Sesame")); third = self.b.workspace("Third")
+        self.send(self.other, title="Sesame")
+        self.backup()
+        new = json.loads(self.b.http("POST", "/rotate-token", self.a.owner, b"")[2])["owner_key"]
+        self.assertEqual(self.b.owner(new, "/owner/agents/revoke", "muse")[0], 200)
+        agent = self.b.owner(new, "/owner/agents/replace", "claude-code")[1]["key"]
+        self.b.m.suspend_workspace(third["workspace_id"])
+        self.assertEqual(self.b.owner(self.other.owner, "/owner/delete", "B")[0], 200)
+        self.restore()
+        self.assertEqual(self.ping(self.a.agents["muse"]), 200)  # the restored file alone brings it back
+        self.assertEqual(self.start(), {"applied": {"workspaces deleted": 1, "keys withdrawn": 3, "suspensions": 1}, "folders_left": 0})
+        for key in (*self.a.agents.values(), *self.other.agents.values()): self.assertEqual(self.ping(key), 401)
+        for key in (self.a.owner, self.other.owner): self.assertEqual(self.b.http("GET", "/owner/agents", key)[0], 401)
+        self.assertEqual(self.b.http("GET", "/owner/agents", third["owner_key"])[0], 403)
+        self.assertFalse(os.path.exists(os.path.join(self.b.files, self.other.id)))
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM tasks WHERE workspace_id=?", self.other.id), [(0,)])
+        # The keys that took their place work, and a second time changes nothing.
+        self.assertEqual((self.ping(agent), self.b.http("GET", "/owner/agents", new)[0]), (200, 200))
+        self.assertEqual([x["name"] for x in json.loads(self.b.http("GET", "/owner/agents", new)[2])["agents"]], ["claude-code"])
+        self.assertEqual(self.start(), {"applied": {}, "folders_left": 0})
+        for name in os.listdir(self.b.tmp.name):
+            path = os.path.join(self.b.tmp.name, name)
+            if os.path.isfile(path): self.assertNotIn(b"Sesame", open(path, "rb").read(), name)
+
+    def test_what_is_in_it(self):
+        self.b.owner(self.a.owner, "/owner/agents/revoke", "muse"); self.b.m.suspend_workspace(self.a.id); self.b.m.unsuspend_workspace(self.a.id)
+        self.b.http("POST", "/rotate-token", self.a.owner, b"")
+        self.assertEqual([(x["op"], set(x) - {"id", "at", "op"}) for x in self.journal()],
+                         [("journal", {"since"}), ("revoke", {"ws", "old"}), ("suspend", {"ws"}), ("unsuspend", {"ws"}), ("replace", {"ws", "old", "new"})])
+        self.assertNotIn("muse", open(self.b.m.JOURNAL).read()); self.assertNotIn("brg_", open(self.b.m.JOURNAL).read())
+        self.assertEqual(stat.S_IMODE(os.stat(self.b.m.JOURNAL).st_mode), 0o600)
+
+    def test_nothing_is_done_without_its_line(self):
+        os.chmod(self.b.m.JOURNAL, 0o400)
+        for path, name in (("/owner/agents/revoke", "muse"), ("/owner/agents/replace", "muse"), ("/owner/delete", "A")):
+            self.assertEqual(self.b.owner(self.a.owner, path, name)[0], 500)
+        self.assertEqual(self.b.http("POST", "/rotate-token", self.a.owner, b"")[0], 500)
+        os.chmod(self.b.m.JOURNAL, 0o600)
+        self.assertEqual((self.ping(self.a.agents["muse"]), len(self.journal())), (200, 1))
+
+    def test_a_line_whose_change_failed_does_not_count(self):
+        m, key = self.b.m, self.b.m.who_is(self.a.owner)
+        class Broken:
+            def __init__(self, conn): self.conn = conn
+            def __getattr__(self, name): return getattr(self.conn, name)
+            def execute(self, statement, *values):
+                if statement == "COMMIT": raise sqlite3.OperationalError("disk I/O error")
+                return self.conn.execute(statement, *values)
+        real, m.connect = m.connect, lambda: Broken(real())
+        try:
+            for change in (lambda: m.rotate_token(self.a.id, key), lambda: m.delete_workspace(key, "A")):
+                with self.assertRaises(sqlite3.OperationalError): change()
+        finally: m.connect = real
+        self.assertEqual([x["op"] for x in self.journal()], ["journal", "replace", "void", "delete", "void"])
+        self.assertEqual(self.start(), {"applied": {}, "folders_left": 0})
+        self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 200)
+
+    def test_a_line_that_was_cut_off(self):
+        with open(self.b.m.JOURNAL, "a") as f: f.write('{"id":"x","at":"2')
+        self.b.owner(self.a.owner, "/owner/delete", "A")
+        _, lines = self.b.m.read_journal()
+        self.assertEqual([x["ws"] for x in lines], [self.a.id]); self.assertIn("ALERT: 1 lines", " ".join(self.b.logged))
+
+    def test_a_database_needs_its_own_journal(self):
+        m, path = self.b.m, self.b.m.JOURNAL
+        with open(path) as f: mine = f.read()
+        for text in (None, "", "not a journal\n", mine.replace(self.journal()[0]["id"], MISSING)):
+            os.unlink(path)
+            if text is not None:
+                with open(path, "w") as f: f.write(text)
+            self.assertIn("journal of withdrawals", m.init_db() or "", text)
+            if text is None: open(path, "w").close()
+        with open(path, "w") as f: f.write(mine)
+        self.assertIsNone(m.init_db())
+        # Lost for good: the operator has to say so.
+        os.unlink(path); self.assertIsNone(m.init_db(True)); self.assertIsNone(m.init_db())
+        # A new database takes the journal that is there.
+        self.assertEqual(self.b.owner(self.a.owner, "/owner/delete", "A")[0], 200)
+        m.DB_PATH += ".new"; self.assertIsNone(m.init_db()); self.assertEqual(len(self.journal()), 2)
+
+    def test_old_lines_go_and_older_databases_are_refused(self):
+        m, real = self.b.m, self.b.m.now
+        for days, name in ((-200, "muse"), (-10, "claude-code")):
+            m.now = lambda seconds=0, days=days: real(seconds + days * 86_400)
+            if days == -200:
+                with open(m.JOURNAL) as f: head = {**json.loads(f.readline()), "since": m.now(-60)}
+                m.write_journal(head, [])
+            self.assertEqual(self.b.owner(self.a.owner, "/owner/agents/revoke", name)[0], 200)
+        m.now = real
+        self.assertEqual(len(self.journal()), 3); self.assertIsInstance(self.start(), dict)
+        head, line = self.journal()
+        self.assertEqual((line["op"], head["since"] > real(-91 * 86_400)), ("revoke", True))
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn: conn.execute("UPDATE meta SET value=? WHERE name='used'", (real(-91 * 86_400),))
+        self.assertIn("Use a newer backup", m.init_db())
+
+
+class Suspension(Case):
+    """Ledger 20, S3-06."""
+    def test_every_key_is_refused_and_nothing_is_lost(self):
+        art = self.artifact(content_base64=b64(b"x")); calls = (
+            ("POST", "/mcp", self.a, {"id": 1, "method": "ping"}), ("GET", f"/files/{art['id']}", self.a, None),
+            ("GET", "/owner/agents", self.a.owner, None), ("GET", "/owner/export", self.a.owner, None), ("POST", "/owner/delete", self.a.owner, {"name": "A"}),
+            ("POST", "/owner/agents/revoke", self.a.owner, {"name": "muse"}), ("POST", "/rotate-token", self.a.owner, b""))
+        key, owner = self.b.m.who_is(self.a), self.b.m.who_is(self.a.owner)
+        self.b.m.suspend_workspace(self.a.id)
+        for call in calls:
+            status, _, body = self.b.http(*call)
+            self.assertEqual(status, 403, call); self.assertIn(b"suspended by the operator", body)
+        # Also a call that was under way.
+        with self.assertRaises(self.b.m.Suspended): self.b.m.call(key, "bridge_presence", {})
+        with self.assertRaises(self.b.m.Suspended): self.b.m.delete_workspace(owner, "A")
+        self.send(self.other)
+        self.b.m.unsuspend_workspace(self.a.id)
+        self.assertEqual(self.b.http("GET", f"/files/{art['id']}", self.a)[2], b"x")
+
+    def test_commands(self):
+        m = self.b.m; self.artifact(content_base64=b64(b"x" * 100_000), title="Sesame")
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn:
+            conn.execute("UPDATE workspaces SET email='Sesame+1@example.com', mailbox='sesame@example.com' WHERE id=?", (self.a.id,))
+        m.suspend_workspace(self.other.id)
+        first, second = m.list_workspaces()
+        self.assertEqual((first["workspace_id"], first["mail_domain"], first["megabytes"], first["suspended_since"]), (self.a.id, "example.com", 0.1, ""))
+        self.assertTrue(second["suspended_since"]); self.assertNotIn("esame", str(first)); self.assertTrue(first["last_use"] > first["created"])
+        self.assertEqual([x["workspace_id"] for x in m.list_workspaces("sesame+2@Example.com")], [self.a.id])
+        self.assertEqual(m.remove_workspace(self.a.id), {"deleted": True, "files": "removed"})
+        self.assertEqual((self.rows("SELECT id FROM workspaces"), os.path.exists(os.path.join(self.b.files, self.a.id))), ([(self.other.id,)], False))
+        self.assertEqual([x["op"] for x in m.read_journal()[1]], ["suspend", "delete"])
+        for change in (m.remove_workspace, m.suspend_workspace, m.unsuspend_workspace):
+            with self.assertRaises(m.ToolError): change(MISSING)
+
+    def test_from_the_command_line(self):
+        env = clean_env(BRIDGE_DB=self.b.db, BRIDGE_FILES=self.b.files)
+        def run(*args): return subprocess.run([sys.executable, SERVER, *args], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(len(json.loads(run("list-workspaces").stdout)), 2)
+        self.assertEqual(run("suspend-workspace", self.a.id).returncode, 0); self.assertEqual(self.b.http("POST", "/mcp", self.a, b"{}")[0], 403)
+        self.assertEqual(run("unsuspend-workspace", self.a.id).returncode, 0); self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 200)
+        self.assertEqual(json.loads(run("delete-workspace", self.a.id).stdout)["deleted"], True); self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 401)
+        self.assertEqual(json.loads(run("apply-journal").stdout), {"applied": {}, "folders_left": 0})
+        for wrong in (("delete-workspace",), ("delete-workspace", "a", "b"), ("list-workspaces", "a", "b"), ("apply-journal", "x"), ("nothing",)):
+            self.assertIn("usage", run(*wrong).stderr)
+        os.unlink(self.b.m.JOURNAL)
+        self.assertIn("put it back", run("list-workspaces").stderr); self.assertEqual(run("new-journal").returncode, 0)
+        self.assertEqual(run("list-workspaces").returncode, 0)
+
+
+class Memory(Case):
+    """S3-02: what all requests together can take, not only those of one workspace."""
+    def big(self, key, size=200_000):
+        return self.b.http("POST", "/mcp", key, {"id": 1, "method": "tools/call", "params": {"name": "bridge_send_artifact",
+                           "arguments": {"to": "muse", "type": "file", "title": "x", "content_base64": "A" * size}}})[0]
+
+    def test_one_large_and_few_small_requests_at_a_time(self):
+        m, real, lock = self.b.m, self.b.m.handle_rpc, threading.Lock()
+        now, most = {"large": 0, "all": 0}, {"large": 0, "all": 0}
+        def watched(key, raw):
+            kinds = ("large", "all") if len(raw) > m.SMALL_BODY else ("all",)
+            with lock:
+                for k in kinds: now[k] += 1; most[k] = max(most[k], now[k])
+            try: time.sleep(0.05); return real(key, raw)
+            finally:
+                with lock:
+                    for k in kinds: now[k] -= 1
+        m.handle_rpc = watched
+        teams = [self.b.workspace(f"w{n}") for n in range(16)]  # one of its own for each request
+        keys = [self.b.owner(t["owner_key"], "/owner/agents", "muse")[1]["key"] for t in teams]
+        got = []
+        threads = [threading.Thread(target=lambda k=k: got.append(self.big(k))) for k in keys[:8]] + [
+            threading.Thread(target=lambda k=k: got.append(self.b.http("POST", "/mcp", k, {"id": 1, "method": "ping"})[0])) for k in keys[8:]]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual((got, most["large"]), ([200] * 16, 1)); self.assertLessEqual(most["all"], m.MAX_WORKING); self.assertGreater(most["all"], 1)
+
+    def test_a_large_request_that_waits_is_refused_in_time(self):
+        self.b.m.TURN_SECONDS = 0.2
+        with self.b.m.LIMITS.large:
+            self.assertEqual(self.big(self.a), 503); self.send()
+        self.assertEqual(self.big(self.a), 200)
+
+    def test_large_answers_that_wait_are_limited(self):
+        m, ping = self.b.m, {"id": 1, "method": "tools/list"}
+        m.BIG_ANSWER, m.MAX_ANSWERS = 1000, 30_000
+        self.assertEqual(self.b.http("POST", "/mcp", self.a, ping)[0], 200)
+        with m.LIMITS.holding(29_000) as fits:
+            self.assertTrue(fits); status, _, body = self.b.http("POST", "/mcp", self.a, ping)
+            self.assertEqual(status, 503); self.assertIn(b"was carried out", body); self.send()
+        self.assertEqual((self.b.http("POST", "/mcp", self.a, ping)[0], m.LIMITS.answers, m.LIMITS.inflight), (200, 0, 0))
+
+    def test_bytes_per_day(self):
+        """S3-11."""
+        art = self.artifact(content_base64=b64(b"x" * 50_000))
+        self.b.m.MAX_SENT = self.b.m.LIMITS.sent(self.a.id) + 90_000
+        codes = [self.b.http("GET", f"/files/{art['id']}", self.a)[0] for _ in range(4)]
+        self.assertEqual(codes, [200, 200, 429, 429]); self.send(self.other)
+        self.assertEqual(self.b.http("GET", "/owner/export", self.a.owner)[0], 200)  # the owner can still leave
+
+    def test_artifacts_of_all_names_share_one_limit(self):
+        """Ledger 19: names come and go, the total stays."""
+        m = self.b.m; m.MAX_ARTIFACT_STORE = 60_000
+        for n in range(6):
+            key = self.b.owner(self.a.owner, "/owner/agents", f"helper-{n}")[1]["key"]
+            for _ in range(2): self.artifact(to=f"helper-{n}", body="x" * 9000, content_base64=b64(b"y" * 100))
+            self.assertEqual(self.b.owner(self.a.owner, "/owner/agents/revoke", f"helper-{n}")[0], 200)
+        size = self.rows("SELECT SUM(bytes+(file_bytes+4095)/4096*4096), COUNT(*) FROM artifacts WHERE workspace_id=?", self.a.id)[0]
+        self.assertLessEqual(size[0], 60_000); self.assertEqual(size[1], len(os.listdir(os.path.join(self.b.files, self.a.id)))); self.assertEqual(size[1], 4)
+        m.MAX_ARTIFACT_ROWS = 2; self.artifact(); self.assertEqual(self.rows("SELECT COUNT(*) FROM artifacts WHERE workspace_id=?", self.a.id), [(2,)])
+
+
+class Proxy(Case):
+    """S3-08 and S3-09."""
+    def test_a_key_is_only_taken_in_one_form(self):
+        ping = lambda given: self.b.http("POST", "/mcp", None, {"id": 1, "method": "ping"}, {"Authorization": given})[0]
+        self.assertEqual([ping(x + self.a) for x in ("Bearer ", "bearer ", "Bearer   ")], [200] * 3)
+        for given in ("Bearer \t" + self.a, "Bearer\t" + self.a, "Bearer " + self.a + "\t", "Bearer " + self.a + " x", "Bearer" + self.a, self.a, "Basic " + self.a, "Bearer \xa0" + self.a):
+            self.assertEqual(ping(given), 401, given[:12])
+        with socket.create_connection(("127.0.0.1", self.b.port), 5) as s:
+            line = f"Authorization: Bearer {self.a}\r\n"
+            s.sendall(f"POST /mcp HTTP/1.1\r\nHost: x\r\n{line}{line}Content-Length: 2\r\n\r\n{{}}".encode()); self.assertIn(b" 401 ", s.recv(100))
+
+    def test_a_forgotten_setting_is_noticed(self):
+        for _ in range(2): self.b.http("GET", "/health", headers={"X-Forwarded-For": "192.0.2.1"})
+        self.assertEqual(sum("BRIDGE_TRUST_PROXY is off" in x for x in self.b.logged), 1)
+        b = Bridge({"BRIDGE_TRUST_PROXY": "on"})
+        try: b.http("GET", "/health", headers={"X-Forwarded-For": "192.0.2.1"}); self.assertEqual(b.logged, [])
+        finally: b.close()
 
 
 class SignupOff(unittest.TestCase):

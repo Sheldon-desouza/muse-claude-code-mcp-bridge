@@ -12,7 +12,12 @@ workspace data goes through Workspace.sql, which refuses to run one that is not
 limited to the workspace the key belongs to.
 
 Sign-up is off unless RESEND_API_KEY, SIGNUP_FROM_EMAIL and PUBLIC_BASE_URL are
-set. A workspace is made only after the link in an email is confirmed.
+set, and the pages people agree to (PRIVACY_URL, TERMS_URL, TERMS_VERSION). A
+workspace is made only after the link in an email is confirmed.
+
+Deleted workspaces and withdrawn keys are also listed in a journal outside the
+database, see BRIDGE_JOURNAL. The start applies it, so a restored backup does
+not bring them back.
 
 There is no approval gate. A workspace has a setting per catalogue tool,
 ask-first or go-ahead. It is advisory: agents can change it, the bridge does
@@ -31,6 +36,12 @@ On the server itself, with access to the database file:
   python3 server.py create-workspace "My workspace"    owner key shown once
   python3 server.py rotate-token <workspace id>        new owner key, the old one stops at once
   python3 server.py reset-limits <workspace id>        see reset_limits
+  python3 server.py list-workspaces [email address]    all, or the one of that address
+  python3 server.py suspend-workspace <workspace id>   refuse all its keys, keep its data
+  python3 server.py unsuspend-workspace <workspace id>
+  python3 server.py delete-workspace <workspace id>    at once, as when its owner does it
+  python3 server.py apply-journal                      what every start does as well
+  python3 server.py new-journal                        only if the journal is lost for good
 Over HTTP, with the admin token:
   POST /admin/workspaces      {"name": "..."}
   POST /admin/rotate-token    {"workspace_id": "..."}  only with BRIDGE_HTTP_ROTATION=on
@@ -45,7 +56,7 @@ Over HTTP, with the owner key of the workspace:
 """
 import base64, binascii, contextlib, datetime, hashlib, hmac, html, io, ipaddress, json, os, queue, re
 import secrets, socket, sqlite3, ssl, sys, threading, time, traceback, unicodedata, urllib.request, uuid, zipfile
-from collections import defaultdict, deque, namedtuple
+from collections import Counter, defaultdict, deque, namedtuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
@@ -65,7 +76,19 @@ ADMIN_FAILURES = 10            # wrong admin tokens per minute that get more tha
 MAX_ROTATIONS = 10             # of the owner key per day, by the owner
 MAX_KEY_CHANGES = 100          # agent keys made or replaced per day; revoking one is never refused
 MAX_EXPORTS_PER_DAY = 10       # per workspace
-DB_VERSION = 3                 # user_version of a database made by this code
+DB_VERSION = 4                 # user_version of a database made by this code
+
+def number(name, default):
+    """A whole number from the environment, or -1 if it is something else."""
+    given = os.environ.get(name, "").strip() or str(default)
+    return int(given) if re.fullmatch(r"[0-9]{1,6}", given) else -1
+
+# The journal of withdrawals, see commit_withdrawal. Keep it, and its backup,
+# apart from the database: it is there for when an older database is put back.
+JOURNAL = (os.environ.get("BRIDGE_JOURNAL", "").strip()
+           or os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "withdrawn.jsonl"))
+JOURNAL_DAYS = 90              # a database that was last used before that is refused
+BACKUP_DAYS = number("BRIDGE_BACKUP_DAYS", 35)  # how long backups are kept: the pages and messages say so
 
 # Sign-up. Off unless all three email settings are there.
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
@@ -76,15 +99,39 @@ WORKSPACE_CAP = int(CAP_SETTING) if re.fullmatch(r"[0-9]{1,6}", CAP_SETTING) els
 # With "on" the client address is the last one in X-Forwarded-For. Only right
 # behind a proxy that sets it: without one, anybody can write that header.
 TRUST_PROXY = os.environ.get("BRIDGE_TRUST_PROXY", "").strip() or "off"
+# What people agree to when they sign up. Either these three, or the drafts in
+# legal/, which this server then shows itself, as drafts.
+PRIVACY_URL = os.environ.get("PRIVACY_URL", "").strip()
+TERMS_URL = os.environ.get("TERMS_URL", "").strip()
+TERMS_VERSION = os.environ.get("TERMS_VERSION", "").strip()
+SERVE_DRAFTS = os.environ.get("BRIDGE_SERVE_DRAFT_TERMS", "").strip() or "off"
+DRAFTS = {"/privacy": "PRIVACY-DRAFT.md", "/terms": "TERMS-DRAFT.md"}
+
 HOUR, DAY = 3600, 86_400
 CONFIRM_SECONDS = HOUR         # how long an emailed link works
-SIGNUPS_PER_ADDRESS = 5        # per hour, see H.address
-SIGNUPS_PER_EMAIL = 5          # messages per day to one email address
+# Requests on the form. A network is one IPv4 address or an IPv6 /56, a range is
+# an IPv4 /24 or an IPv6 /48, see H.networks.
+SIGNUPS_PER_NETWORK = 5        # per hour
+SIGNUPS_PER_NETWORK_DAY = 10
+SIGNUPS_PER_RANGE = 20         # per day
 SIGNUPS_TOTAL = 60             # per hour, all together
+# Messages per day. A mailbox is an address without its variants, see mailbox_of.
+MAILS_PER_MAILBOX = 5
+MAILS_PER_MAILBOX_NETWORK = 2  # of these, asked for from one network
+MAILS_PER_DOMAIN = 10          # not for LARGE_PROVIDERS
+MAILS_PER_DAY = number("SIGNUP_MAILS_PER_DAY", 80)  # sign-up messages, all together
+NOTICES_PER_WORKSPACE = 3      # of each kind, see NOTICE_MAILS
+NOTICES_PER_DAY = 20           # of each kind, all together
+MAIL_FAILURES = 5              # in a row, then sign-up stops for an hour
+# New workspaces by sign-up.
+NEW_PER_DAY = number("BETA_NEW_PER_DAY", 10)        # all together
+NEW_PER_NETWORK = 3            # per day
+WORKSPACES_PER_DOMAIN = 3      # at any time, not for LARGE_PROVIDERS
 MAX_PENDING = 100              # links that wait for confirmation
-MAX_WAITING = 20               # requests that wait for the mail thread
+MAX_WAITING = 20               # sign-ups that wait for the mail thread
+MAX_NOTICES = 20               # messages to owners that can wait as well
 MAIL_SECONDS = 10
-PRUNE_SECONDS = 600            # expired links and their addresses go at least this often
+PRUNE_SECONDS = 600            # expired links and their addresses go at least this often, see housekeeping
 
 # Sizes in bytes unless a comment says otherwise.
 MAX_FILE_MB = 8
@@ -109,9 +156,15 @@ HEADER_BYTES = 32_768
 BODY_SECONDS = 60
 SEND_SECONDS = 60
 MAX_WORKSPACE_REQUESTS = 8     # received, waiting or answered at the same time for one workspace
-MAX_WORKSPACE_INFLIGHT = 2 * MAX_BODY
-MAX_INFLIGHT = 8 * MAX_BODY    # request bodies in memory, all workspaces together
+MAX_WORKSPACE_INFLIGHT = MAX_BODY + 1_000_000
+MAX_INFLIGHT = 4 * MAX_BODY    # request bodies in memory, all workspaces together
 SMALL_BODY = 65_536            # does not count for that: MAX_CONNECTIONS bounds these
+# Work on a request takes up to ten times its size in memory, so these are for
+# the whole server: see Limits.room and the memory table in deploy/README-DEPLOY.md.
+MAX_WORKING = 4                # tool calls worked on at the same time, of these one over SMALL_BODY
+BIG_ANSWER = 1_000_000
+MAX_ANSWERS = 40_000_000       # answers over BIG_ANSWER that clients have not taken yet
+MAX_SENT = 1_000_000_000       # bytes per day and workspace, answers and files, without exports
 # Of these requests, one per workspace is worked on, the others wait for it.
 TURN_SECONDS = 30              # longest wait
 CPU_SECONDS = 20               # processor time per minute and workspace
@@ -130,8 +183,8 @@ MAX_FORM = 4096
 
 # What one workspace can keep. Unfinished tasks are never removed: a full inbox
 # refuses new ones until some are closed. Closed tasks, artifacts, posts and
-# routine audit entries go oldest first. Together about 100 MB of database and
-# 200 MB of files at most, so no workspace can fill the disk for the others.
+# routine audit entries go oldest first. The disk budget in deploy/README-DEPLOY.md
+# adds this up, so that no workspace can fill the disk for the others.
 MAX_AGENTS = 10                # names, including the two built-in ones, with or without a key
 MAX_UNFINISHED = 100           # open and blocked tasks per recipient
 MAX_UNFINISHED_BYTES = 2_400_000
@@ -139,7 +192,12 @@ MAX_TASKS = 2000
 MAX_TASK_BYTES = 25_000_000    # more than ten full inboxes
 MAX_ARTIFACTS = 200            # per recipient
 MAX_ARTIFACT_BYTES = 2_000_000 # per recipient, without the attached files
-MAX_FILE_BYTES = 200_000_000   # attached files of the whole workspace
+# Artifacts of the whole workspace, texts and files together, whoever they are
+# for: so removing agents and adding new names does not make room for more.
+ARTIFACT_MB = number("BRIDGE_ARTIFACT_MB", 75)
+MAX_ARTIFACT_STORE = ARTIFACT_MB * 1_000_000
+MAX_ARTIFACT_ROWS = MAX_ARTIFACTS * (MAX_AGENTS + 1)  # both is a recipient too
+FILE_BLOCK = 4096              # a file takes at least this much of the disk
 MAX_POSTS = 500                # per channel
 MAX_POST_BYTES = 1_500_000     # per channel
 MAX_AUDIT = 5000               # routine entries
@@ -161,6 +219,13 @@ class ToolError(Exception):
     """The call is valid but cannot be done. The message is safe to return."""
 class Unauthorised(Exception):
     """The key was replaced or revoked, or its workspace deleted, meanwhile."""
+    answer = 401, {"error": "unauthorised"}
+class Suspended(Unauthorised):
+    """The operator suspended the workspace. Its keys are right, and refused."""
+    answer = 403, {"error": "this workspace is suspended by the operator of this server; its data is kept, and "
+                            "no key works until the operator lifts it"}
+class JournalError(Exception):
+    """The journal of withdrawals cannot be relied on. The message says why."""
 
 
 def now(seconds=0):
@@ -191,6 +256,18 @@ def config_error():
     if HTTP_ROTATION not in ("on", "off"): return "BRIDGE_HTTP_ROTATION must be on or off"
     if TRUST_PROXY not in ("on", "off"): return "BRIDGE_TRUST_PROXY must be on or off"
     if WORKSPACE_CAP < 0: return "BETA_WORKSPACE_CAP must be a whole number from 0 to 999999"
+    for name, value, least, most in (("BETA_NEW_PER_DAY", NEW_PER_DAY, 0, 999_999), ("SIGNUP_MAILS_PER_DAY", MAILS_PER_DAY, 0, 999_999),
+                                     ("BRIDGE_ARTIFACT_MB", ARTIFACT_MB, 10, 10_000), ("BRIDGE_BACKUP_DAYS", BACKUP_DAYS, 1, JOURNAL_DAYS - 10)):
+        if not least <= value <= most: return f"{name} must be a whole number from {least} to {most}"
+    if SERVE_DRAFTS not in ("on", "off"): return "BRIDGE_SERVE_DRAFT_TERMS must be on or off"
+    if SERVE_DRAFTS == "on":
+        if PRIVACY_URL or TERMS_URL or TERMS_VERSION: return "BRIDGE_SERVE_DRAFT_TERMS is on: PRIVACY_URL, TERMS_URL and TERMS_VERSION must be empty"
+        try: draft_version()
+        except OSError: return "BRIDGE_SERVE_DRAFT_TERMS is on, but the drafts in legal/ cannot be read"
+    for name, url in (("PRIVACY_URL", PRIVACY_URL), ("TERMS_URL", TERMS_URL)):
+        if url and not URL_RE.fullmatch(url): return f"{name} must be an https:// address"
+    if TERMS_VERSION and not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", TERMS_VERSION):
+        return "TERMS_VERSION may only contain up to 40 letters, digits, dots, underscores and hyphens"
     if RESEND_API_KEY and not re.fullmatch(r"[\x21-\x7e]+", RESEND_API_KEY):
         return "RESEND_API_KEY may only contain printable ASCII without spaces"
     if PUBLIC_URL and not re.fullmatch(r"https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?", PUBLIC_URL):
@@ -201,7 +278,20 @@ def config_error():
         except BadParams: return "SIGNUP_FROM_EMAIL must be an address, or a name and <address>"
     return None
 
-def signup_on(): return bool(RESEND_API_KEY and SIGNUP_FROM and PUBLIC_URL)
+def draft_version():
+    """Changes with the text of the drafts."""
+    digest = hashlib.sha256()
+    for name in DRAFTS.values():
+        with open(os.path.join(BASE, "legal", name), "rb") as f: digest.update(f.read())
+    return "draft-" + digest.hexdigest()[:12]
+
+def agreement():
+    """(link to the privacy page, link to the terms, their version), or None."""
+    if SERVE_DRAFTS == "on": return (*DRAFTS, draft_version())
+    return (PRIVACY_URL, TERMS_URL, TERMS_VERSION) if PRIVACY_URL and TERMS_URL and TERMS_VERSION else None
+
+def mail_on(): return bool(RESEND_API_KEY and SIGNUP_FROM and PUBLIC_URL)
+def signup_on(): return mail_on() and bool(agreement())
 
 
 # --------------------------------------------------------------- approval
@@ -355,7 +445,7 @@ TOOLS = [
     artifact_ids={"type": "array", "maxItems": 50, "items": ID})},
  {"name": "bridge_status", "description": "Get one task with its replies by id." + UNTRUSTED,
   "inputSchema": schema(["id"], id=ID)},
- {"name": "bridge_send_artifact", "description": f"Send an artifact to an agent, or to both for everyone: image, video, audio, file, blog, LinkedIn or social draft, build report, text, link. Provide content_base64 (max {MAX_FILE_MB}MB decoded), or body for text, or an https url for large media hosted elsewhere. The bridge never posts a draft anywhere, and does not check or record owner approval. Only the newest {MAX_ARTIFACTS} artifacts per recipient and {MAX_FILE_BYTES // 1_000_000}MB of files per workspace are kept." + NAMES + FROM + UNTRUSTED,
+ {"name": "bridge_send_artifact", "description": f"Send an artifact to an agent, or to both for everyone: image, video, audio, file, blog, LinkedIn or social draft, build report, text, link. Provide content_base64 (max {MAX_FILE_MB}MB decoded), or body for text, or an https url for large media hosted elsewhere. The bridge never posts a draft anywhere, and does not check or record owner approval. Only the newest {MAX_ARTIFACTS} artifacts per recipient and {ARTIFACT_MB}MB of artifacts per workspace, texts and files together, are kept." + NAMES + FROM + UNTRUSTED,
   "inputSchema": schema(["to", "type", "title"], to=AGENT, from_=AGENT, type=enum(ARTIFACT_TYPES),
     title=TITLE, body=BODY, url=text(2000), filename=text(255), mime=text(100),
     content_base64={"type": "string"}, task_id=ID, meta={"type": "object"})},
@@ -491,11 +581,13 @@ def check_url(url):
 # every index, so the cost of a query does not depend on other workspaces.
 SCHEMA = """
 CREATE TABLE workspaces(
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE, created TEXT NOT NULL);
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT, mailbox TEXT UNIQUE, created TEXT NOT NULL,
+  agreed TEXT NOT NULL, terms TEXT NOT NULL, suspended TEXT NOT NULL);
 CREATE TABLE signups(
-  token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, expires TEXT NOT NULL);
-CREATE INDEX signups_email ON signups(email);
-CREATE TABLE deletions(workspace_id TEXT PRIMARY KEY, at TEXT NOT NULL);
+  token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, mailbox TEXT NOT NULL, expires TEXT NOT NULL);
+CREATE INDEX signups_mailbox ON signups(mailbox);
+CREATE TABLE made(at TEXT NOT NULL);
+CREATE TABLE meta(name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE keys(
   workspace_id TEXT NOT NULL, agent TEXT NOT NULL, hash TEXT NOT NULL UNIQUE,
   created TEXT NOT NULL, PRIMARY KEY(workspace_id, agent));
@@ -556,9 +648,10 @@ def connect():
     conn.create_function("has", 2, lambda text, query: query in text.lower(), deterministic=True)
     return conn
 
-def init_db():
-    """Create the database, readable by this user only. Returns why it cannot
-    be used, or None. Call once per process, before any other connection."""
+def init_db(new_journal=False):
+    """Create the database, readable by this user only, and tie it to its
+    journal. Returns why it cannot be used, or None. Call once per process,
+    before any other connection."""
     try:
         # SQLite gives its -wal and -shm files the mode of the database file.
         fd = os.open(DB_PATH, os.O_RDWR | os.O_CREAT, 0o600)
@@ -571,10 +664,12 @@ def init_db():
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == 0 and not conn.execute("SELECT 1 FROM sqlite_master").fetchone():
                 for statement in SCHEMA.split(";"): conn.execute(statement)
-                conn.execute("PRAGMA user_version=3")
-                version = DB_VERSION
+                conn.execute(f"PRAGMA user_version={DB_VERSION}")
+                version, new_journal = DB_VERSION, True  # nothing in it yet that could come back
+            if version == DB_VERSION: open_journal(conn, new_journal)
             conn.execute("COMMIT")
         finally: conn.close()
+    except JournalError as e: return str(e)
     except (OSError, sqlite3.Error) as e:
         return f"the database file in BRIDGE_DB cannot be opened ({type(e).__name__})"
     if version != DB_VERSION:
@@ -582,8 +677,138 @@ def init_db():
     return None
 
 
+# --------------------------------------------------------------- journal
+# Putting back a backup of the database would bring back what was deleted or
+# withdrawn after it was made. So each of these is also a line in a file of its
+# own: a time, a random workspace id, and the SHA-256 of random keys, as in the
+# database. No names, no addresses, no content. Lines are only ever added, except
+# that those older than JOURNAL_DAYS are taken out.
+def append_journal(**line):
+    """On the disk when this returns. Never creates the file: one that is
+    missing has to be noticed."""
+    data = dumps(line).encode("ascii") + b"\n"
+    fd = os.open(JOURNAL, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+    try:
+        size = os.fstat(fd).st_size
+        # After a line that was cut off, for want of space say, start a new one.
+        if size and os.pread(fd, 1, size - 1) != b"\n": data = b"\n" + data
+        if os.write(fd, data) != len(data): raise OSError("journal not written")
+        os.fsync(fd)
+    finally: os.close(fd)
+
+def commit_withdrawal(conn, op, ws, **hashes):
+    """Commit the transaction of the caller, which holds the write lock, with its
+    line in the journal first. If the line cannot be written nothing is done. If
+    the commit fails the line is taken back. If the process dies between the two,
+    the next start does what the line says."""
+    line = {"id": nid(), "at": now(), "op": op, "ws": ws, **hashes}
+    try: append_journal(**line); conn.execute("COMMIT")
+    except BaseException:
+        with contextlib.suppress(OSError): append_journal(id=nid(), at=now(), op="void", of=line["id"])
+        raise
+
+def write_journal(head, lines):
+    """A whole new file in place of the old one, or none of it."""
+    folder, new = os.path.dirname(os.path.abspath(JOURNAL)), JOURNAL + ".new"
+    fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        for line in (head, *lines): f.write(dumps(line).encode("ascii") + b"\n")
+        f.flush(); os.fsync(fd)
+    os.replace(new, JOURNAL)
+    fd = os.open(folder, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def read_journal():
+    """(first line, the others that count), or None if there is no file."""
+    try: f = open(JOURNAL, "rb")
+    except FileNotFoundError: return None
+    lines, bad = [], 0
+    with f:
+        for raw in f:
+            try:
+                line = json.loads(raw)
+                if not all(isinstance(line[k], str) for k in ("op", "id", "at")): raise ValueError
+                lines.append(line)
+            except (ValueError, KeyError, TypeError, RecursionError): bad += bool(raw.strip())
+    if bad: log("ALERT:", bad, "lines of the journal cannot be read and are left out")
+    if not lines or lines[0]["op"] != "journal" or not isinstance(lines[0].get("since"), str):
+        raise JournalError(f"the file at {JOURNAL} is not a journal of withdrawals, or its beginning is damaged; put it back from its backup")
+    void = {line.get("of") for line in lines if line["op"] == "void"}
+    return lines[0], [line for line in lines[1:] if line["op"] not in ("void", "journal") and line["id"] not in void]
+
+def meta(conn, name, value=None):
+    if value is not None: conn.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (name, value))
+    row = conn.execute("SELECT value FROM meta WHERE name=?", (name,)).fetchone()
+    return row["value"] if row else ""
+
+def open_journal(conn, new=False):
+    """Refuse a database without the journal it belongs to: what was deleted or
+    withdrawn since would work again, and nobody would be told. new: take the
+    journal that is there, or begin one."""
+    found = read_journal()
+    if not found and new:
+        found = {"id": nid(), "at": now(), "op": "journal", "since": now()}, []
+        write_journal(*found)
+    last = "Only if it is lost for good, run: server.py new-journal"
+    if not found: raise JournalError(f"the journal of withdrawals is not at {JOURNAL} (BRIDGE_JOURNAL); put it back from its backup. {last}")
+    if new: meta(conn, "journal", found[0]["id"]); meta(conn, "used", now())
+    if meta(conn, "journal") != found[0]["id"]:
+        raise JournalError(f"the journal of withdrawals at {JOURNAL} belongs to another database; put back the right one. {last}")
+    if meta(conn, "used") < found[0]["since"]:
+        raise JournalError(f"this database was last used before {found[0]['since']}, which is as far as the journal of withdrawals goes "
+                           "back: what was deleted or withdrawn before that would come back. Use a newer backup")
+
+def new_journal():
+    """The work is done by init_db, which was told to."""
+    return {"journal": JOURNAL, "note": "in use from now on; what was deleted or withdrawn before and is not in it cannot be applied again"}
+
+def apply_journal():
+    """Delete and withdraw again what the journal lists, for a database that was
+    restored. Changes nothing in one that is up to date."""
+    conn, done = connect(), Counter()
+    try:
+        conn.execute("BEGIN IMMEDIATE")  # nobody can add a line meanwhile
+        found = read_journal()
+        if not found: raise JournalError(f"the journal of withdrawals is not at {JOURNAL}")
+        head, lines = found
+        for line in lines:
+            w, op = Workspace(conn, line.get("ws", "")), line["op"]
+            if not w.exists(): continue
+            if op == "delete": w.erase(); done["workspaces deleted"] += 1; continue
+            if op in ("suspend", "unsuspend"):
+                want = line["at"] if op == "suspend" else ""
+                changed = conn.execute("UPDATE workspaces SET suspended=? WHERE id=? AND suspended!=?", (want, w.ws, want)).rowcount
+                done["suspensions"] += changed; continue
+            row = w.one("SELECT agent FROM keys WHERE workspace_id=:ws AND hash=:old", old=line.get("old", ""))
+            if not row: continue
+            if op == "revoke": w.remove_agent(row["agent"])
+            # The key that took its place works, also if this database never had it.
+            elif op == "replace": w.set_key(row["agent"], line["new"])
+            w.record("admin", "", "withdrawn-again", "ok", {"id": row["agent"]} if row["agent"] else {})
+            done["keys withdrawn"] += 1
+        left = [line["ws"] for line in lines if line["op"] == "delete" and not remove_folder(line["ws"])]
+        since = now(-JOURNAL_DAYS * DAY)
+        if head["since"] < since and any(line["at"] < since for line in lines):
+            # A line is still needed while the files of its workspace are there.
+            write_journal({**head, "since": since}, [line for line in lines if line["at"] >= since or line.get("ws") in left])
+        meta(conn, "used", now())
+        conn.execute("COMMIT")
+        if any(done.values()): log("journal of withdrawals applied:", ", ".join(f"{n} {what}" for what, n in done.items() if n))
+        empty_wal(conn)
+    finally: conn.close()
+    return {"applied": {what: n for what, n in done.items() if n}, "folders_left": len(left)}
+
+def empty_wal(conn):
+    """connect() has deleted rows overwritten. This also empties the log that
+    SQLite keeps next to the database, now if nobody is reading, or else when
+    this is called again by housekeeping."""
+    with contextlib.suppress(sqlite3.Error):
+        conn.execute("PRAGMA busy_timeout=500"); conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+
+
 # --------------------------------------------------- workspaces and keys
-Key = namedtuple("Key", "ws agent hash")  # agent is empty for the owner key
+Key = namedtuple("Key", "ws agent hash suspended")  # agent is empty for the owner key
 
 def new_key(kind):
     key = f"brg_{kind}_" + secrets.token_urlsafe(32)
@@ -597,7 +822,8 @@ def who_is(given):
     hashed = token_hash(given)
     conn = connect()
     # The one statement on this table that is not limited to a workspace.
-    try: row = conn.execute("SELECT workspace_id, agent, hash FROM keys WHERE hash=?", (hashed,)).fetchone()
+    try: row = conn.execute("SELECT workspace_id, agent, hash, (SELECT suspended FROM workspaces WHERE id=workspace_id) "
+                            "FROM keys WHERE hash=?", (hashed,)).fetchone()
     finally: conn.close()
     return Key(*row) if row and hmac.compare_digest(row["hash"], hashed) else None
 
@@ -610,10 +836,10 @@ def check_workspace_name(name):
         raise BadParams("name must not contain control characters")
     return check_value("name", name, WORKSPACE_NAME)
 
-def add_workspace(conn, name, email=None):
+def add_workspace(conn, name, email=None, mailbox=None, terms=""):
     """Within a transaction of the caller."""
     ws, (owner_key, hashed), at = nid(), new_key("owner"), now()
-    conn.execute("INSERT INTO workspaces VALUES(?,?,?,?)", (ws, name, email, at))
+    conn.execute("INSERT INTO workspaces VALUES(?,?,?,?,?,?,?,'')", (ws, name, email, mailbox, at, at if terms else "", terms))
     w = Workspace(conn, ws)
     w.set_key("", hashed)
     w.record("admin", "", "create-workspace", "ok")
@@ -644,9 +870,10 @@ def rotate_token(ws, key=None):
         # These entries are never removed, so their number needs a limit.
         if key and w.today("rotate-own-token") >= MAX_ROTATIONS:
             raise ToolError(f"{MAX_ROTATIONS} changes of the owner key in a day: only the operator can change it now")
+        old = w.key_hash("")
         w.set_key("", hashed)
         w.record("admin", "", "rotate-own-token" if key else "rotate-token", "ok")
-        conn.execute("COMMIT")
+        commit_withdrawal(conn, "replace", ws, old=old, new=hashed)
     finally: conn.close()
     return {"workspace_id": ws, "owner_key": owner_key, "note": SHOWN_ONCE + "; the old owner key no longer works"}
 
@@ -680,10 +907,9 @@ def change_agent_key(key, action, name):
                 raise ToolError(f"this workspace already has {MAX_AGENTS} agent names, muse and claude-code "
                                 "included; revoke one first")
         elif not there: raise ToolError("this workspace has no agent of that name")
+        old = w.key_hash(name)
         if action == "revoke":
-            w.sql("DELETE FROM keys WHERE workspace_id=:ws AND agent=:name AND agent!=''", name=name)
-            w.sql("DELETE FROM agents WHERE workspace_id=:ws AND name=:name", name=name)
-            w.sql("DELETE FROM presence WHERE workspace_id=:ws AND agent=:name", name=name)
+            w.remove_agent(name)
             out = {"revoked": name, "note": "its key no longer works; what the agent wrote stays"}
         else:
             # Never removed from the log, so limited. Revoking always works, and
@@ -695,7 +921,9 @@ def change_agent_key(key, action, name):
             w.set_key(name, hashed)
             out = {"agent": name, "key": agent_key, "note": SHOWN_ONCE}
         w.record("admin", "", action + "-agent-key", "ok", {"id": name})
-        conn.execute("COMMIT")
+        if action == "create": conn.execute("COMMIT")
+        elif action == "revoke": commit_withdrawal(conn, "revoke", w.ws, old=old)
+        else: commit_withdrawal(conn, "replace", w.ws, old=old, new=hashed)
     finally: conn.close()
     return out
 
@@ -722,33 +950,67 @@ DELETE_ALL = ("DELETE FROM keys WHERE workspace_id=:ws", "DELETE FROM agents WHE
               "DELETE FROM replies WHERE workspace_id=:ws", "DELETE FROM artifacts WHERE workspace_id=:ws",
               "DELETE FROM posts WHERE workspace_id=:ws", "DELETE FROM presence WHERE workspace_id=:ws",
               "DELETE FROM audit WHERE workspace_id=:ws")
-DELETIONS_DAYS = 90
 
 def delete_workspace(key, name):
-    """Remove everything about a workspace, for its owner, who has to give its
-    exact name. What stays is a row with its random id and the time: it lets
-    the next start finish the files if this process stops before they are gone,
-    and tells which workspaces to delete again after restoring a backup."""
+    """For the owner, who has to give the exact name."""
+    return remove_workspace(key.ws, key, name)
+
+def remove_workspace(ws, key=None, name=None):
+    """Remove everything about a workspace. Without a key this is the operator,
+    on the server itself. What stays is a line in the journal with the random id
+    and the time: the next start finishes the files if this process stops before
+    they are gone, and deletes it again after restoring a backup."""
+    check_value("workspace_id", ws, ID)
     conn = connect()
     try:
-        w = Workspace(conn, key.ws, key)
+        w = Workspace(conn, ws, key)
         w.begin()
-        row = conn.execute("SELECT name, email FROM workspaces WHERE id=?", (key.ws,)).fetchone()
-        if not isinstance(name, str) or unicodedata.normalize("NFC", name) != row["name"]:
+        row = conn.execute("SELECT name FROM workspaces WHERE id=?", (ws,)).fetchone()
+        if not row: raise ToolError("workspace not found")
+        if key and (not isinstance(name, str) or unicodedata.normalize("NFC", name) != row["name"]):
             raise BadParams("name must be the exact name of this workspace; nothing was deleted")
-        for statement in DELETE_ALL: w.sql(statement)
-        conn.execute("DELETE FROM signups WHERE email=?", (row["email"],))
-        conn.execute("DELETE FROM workspaces WHERE id=?", (key.ws,))
-        conn.execute("INSERT INTO deletions VALUES(?,?)", (key.ws, now()))
-        conn.execute("COMMIT")
-        gone = remove_folder(key.ws)
-        # connect() has deleted rows overwritten. This also empties the log that
-        # SQLite keeps next to the database, now if nobody is reading, or else
-        # when the last connection closes.
-        with contextlib.suppress(sqlite3.Error):
-            conn.execute("PRAGMA busy_timeout=500"); conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        w.erase()
+        commit_withdrawal(conn, "delete", ws)
+        gone = remove_folder(ws)
+        empty_wal(conn)
     finally: conn.close()
     return {"deleted": True, "files": "removed" if gone else "some could not be removed yet; the server tries again when it starts"}
+
+def suspend_workspace(ws, on=True):
+    """For the operator: refuse every key of a workspace, the owner's as well,
+    and keep its data. Holds from the moment this is committed, also for calls
+    that are under way, see Workspace.begin."""
+    check_value("workspace_id", ws, ID)
+    conn = connect()
+    try:
+        w = Workspace(conn, ws)
+        w.begin()
+        if not w.exists(): raise ToolError("workspace not found")
+        conn.execute("UPDATE workspaces SET suspended=? WHERE id=?", (now() if on else "", ws))
+        w.record("admin", "", "suspend" if on else "unsuspend", "ok")
+        commit_withdrawal(conn, "suspend" if on else "unsuspend", ws)
+    finally: conn.close()
+    return {"workspace_id": ws, "suspended": on}
+
+def unsuspend_workspace(ws): return suspend_workspace(ws, False)
+
+def list_workspaces(email=None):
+    """For the operator: what is needed to find one, without what its users wrote."""
+    wanted, out = mailbox_of(check_email(email)) if email else None, []
+    conn = connect()
+    try:
+        for row in conn.execute("SELECT * FROM workspaces ORDER BY created").fetchall():
+            if wanted and row["mailbox"] != wanted: continue
+            w = Workspace(conn, row["id"])
+            last = w.one("SELECT created FROM audit WHERE workspace_id=:ws ORDER BY id DESC LIMIT 1")
+            size = sum(w.one(statement)[0] or 0 for statement in (
+                "SELECT SUM(bytes) FROM tasks WHERE workspace_id=:ws", "SELECT SUM(bytes) FROM posts WHERE workspace_id=:ws",
+                "SELECT SUM(bytes+file_bytes) FROM artifacts WHERE workspace_id=:ws"))
+            out.append({"workspace_id": row["id"], "created": row["created"], "last_use": last["created"] if last else "",
+                        "megabytes": round(size / 1e6, 1), "suspended_since": row["suspended"],
+                        "mail_domain": (row["mailbox"] or "").rpartition("@")[2]})
+    finally: conn.close()
+    return out
 
 def remove_folder(ws):
     """Delete the folder of a workspace. True if it is gone. The folder is
@@ -772,7 +1034,8 @@ def sweep_files():
     """Delete files that no artifact names: a crash between writing a file and
     saving its record leaves one. Only for the start of the server, when no
     upload is under way. Leaves anything alone that the bridge did not name, and
-    every folder of a workspace that this database does not know."""
+    every folder of a workspace that this database does not know; apply_journal
+    removes those of deleted ones."""
     conn = connect()
     try:
         for row in conn.execute("SELECT id FROM workspaces").fetchall():
@@ -784,10 +1047,6 @@ def sweep_files():
             left = [name for name in found if FILE_RE.fullmatch(name) and name not in named]
             w.drop_files(left)
             if left: log(len(left), "files without a record deleted for workspace", w.ws)
-        # Files of a deleted workspace, if the server stopped before they were gone.
-        for row in conn.execute("SELECT workspace_id, at FROM deletions").fetchall():
-            if remove_folder(row["workspace_id"]) and row["at"] < now(-DELETIONS_DAYS * DAY):
-                conn.execute("DELETE FROM deletions WHERE workspace_id=?", (row["workspace_id"],))
     finally: conn.close()
 
 def is_admin(token):
@@ -867,13 +1126,30 @@ class Workspace:
         the request has been under way."""
         self.conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         if not self.key: return
-        row = self.one("SELECT hash FROM keys WHERE workspace_id=:ws AND agent=:agent", agent=self.agent)
+        row = self.one("SELECT hash, (SELECT suspended FROM workspaces WHERE id=workspace_id) AS suspended "
+                       "FROM keys WHERE workspace_id=:ws AND agent=:agent", agent=self.agent)
         if not (row and hmac.compare_digest(row["hash"], self.key.hash)): raise Unauthorised
+        if row["suspended"]: raise Suspended
 
     def exists(self): return bool(self.conn.execute("SELECT 1 FROM workspaces WHERE id=?", (self.ws,)).fetchone())
 
     def set_key(self, agent, hashed):
         self.sql("INSERT OR REPLACE INTO keys VALUES(:ws,:agent,:hash,:at)", agent=agent, hash=hashed, at=now())
+
+    def key_hash(self, agent):
+        row = self.one("SELECT hash FROM keys WHERE workspace_id=:ws AND agent=:agent", agent=agent)
+        return row["hash"] if row else ""
+
+    def remove_agent(self, name):
+        self.sql("DELETE FROM keys WHERE workspace_id=:ws AND agent=:name AND agent!=''", name=name)
+        self.sql("DELETE FROM agents WHERE workspace_id=:ws AND name=:name", name=name)
+        self.sql("DELETE FROM presence WHERE workspace_id=:ws AND agent=:name", name=name)
+
+    def erase(self):
+        """Every row about this workspace, within a transaction of the caller."""
+        for statement in DELETE_ALL: self.sql(statement)
+        self.conn.execute("DELETE FROM signups WHERE mailbox=(SELECT mailbox FROM workspaces WHERE id=?)", (self.ws,))
+        self.conn.execute("DELETE FROM workspaces WHERE id=?", (self.ws,))
 
     def today(self, tool):
         """How often the owner did this in the last 24 hours."""
@@ -1009,8 +1285,8 @@ class Workspace:
             "SELECT id, file, bytes FROM artifacts WHERE workspace_id=:ws AND recipient=:to "
             "ORDER BY rowid DESC", to=to), MAX_ARTIFACTS, MAX_ARTIFACT_BYTES))
         self.drop_artifacts(surplus(self.sql(
-            "SELECT id, file, file_bytes AS bytes FROM artifacts WHERE workspace_id=:ws AND file!='' "
-            "ORDER BY rowid DESC"), sys.maxsize, MAX_FILE_BYTES))
+            "SELECT id, file, bytes+(file_bytes+:block-1)/:block*:block AS bytes FROM artifacts WHERE workspace_id=:ws "
+            "ORDER BY rowid DESC", block=FILE_BLOCK), MAX_ARTIFACT_ROWS, MAX_ARTIFACT_STORE))
 
     def drop_artifacts(self, rows):
         for row in rows:
@@ -1037,7 +1313,7 @@ class Workspace:
                 "channels": CHANNELS, "max_attachment_mb": MAX_FILE_MB, "max_body_characters": MAX_TEXT,
                 "kept": {"agent_names": MAX_AGENTS, "unfinished_tasks_per_recipient": MAX_UNFINISHED,
                          "tasks": MAX_TASKS, "artifacts_per_recipient": MAX_ARTIFACTS,
-                         "file_bytes": MAX_FILE_BYTES, "posts_per_channel": MAX_POSTS,
+                         "artifact_store_bytes": MAX_ARTIFACT_STORE, "posts_per_channel": MAX_POSTS,
                          "routine_audit_entries": MAX_AUDIT, "policy_changes": MAX_POLICY_CHANGES,
                          "registration_changes": MAX_REGISTRATIONS},
                 "large_media": "send an https url instead of base64",
@@ -1339,7 +1615,7 @@ def write_export(key, out):
         return archive.open(info, "w")
     try:
         w.begin(False)
-        about = dict(conn.execute("SELECT id, name, email, created FROM workspaces WHERE id=?", (key.ws,)).fetchone())
+        about = dict(conn.execute("SELECT id, name, email, mailbox, created, agreed, terms FROM workspaces WHERE id=?", (key.ws,)).fetchone())
         conn.execute("COMMIT")
         counts, files, missing = {}, [], []
         for name, newest, statement in EXPORTS:
@@ -1375,12 +1651,36 @@ def write_export(key, out):
 LOCAL = r"[a-z0-9!#$%&'*+/=?^_`{|}~-]+"
 EMAIL_RE = re.compile(LOCAL + r"(\." + LOCAL + r")*@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63}|xn--[a-z0-9-]{2,59})")
 def check_email(email):
-    """The address in lower case. Plain addresses only: no name, no comment, no
-    second address, nothing that means something in a header."""
+    """The address as it was given. Plain addresses only: no name, no comment,
+    no second address, nothing that means something in a header."""
     email = email.strip(" ") if isinstance(email, str) else ""
     if email.isascii() and len(email) <= 254 and len(email.partition("@")[0]) <= 64 and EMAIL_RE.fullmatch(email.lower()):
-        return email.lower()
+        return email
     raise BadParams("email must be one address, such as you@example.com")
+
+# Everybody can have an address there, so many people share the domain.
+LARGE_PROVIDERS = frozenset("""gmail.com outlook.com hotmail.com hotmail.co.uk live.com live.co.uk msn.com yahoo.com
+    yahoo.co.uk ymail.com icloud.com me.com mac.com aol.com proton.me protonmail.com gmx.com gmx.net gmx.de web.de
+    btinternet.com sky.com virginmedia.com talktalk.net""".split())
+SECOND_LEVEL = frozenset("ac co com edu gen gob gov ltd me net nhs nom or org plc sch".split())  # as in co.uk
+
+def mailbox_of(email):
+    """One form for the addresses that reach one mailbox, for counting only:
+    messages go to the address as given. Without capitals and without what
+    follows a +; dots only where they are known to mean nothing. Other variants
+    that a mail provider may offer are not known here."""
+    local, _, domain = email.lower().rpartition("@")
+    local = local.partition("+")[0]
+    if domain in ("gmail.com", "googlemail.com"): local, domain = local.replace(".", ""), "gmail.com"
+    return f"{local}@{domain}"
+
+def mail_group(mailbox):
+    """The domain that somebody registered, as far as its form tells, so that
+    subdomains count together. Empty for the large providers."""
+    labels = mailbox.rpartition("@")[2].split(".")
+    keep = 3 if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in SECOND_LEVEL else 2
+    group = ".".join(labels[-keep:])
+    return "" if group in LARGE_PROVIDERS else group
 
 SALT = secrets.token_hex(16)
 def private(value):
@@ -1389,6 +1689,16 @@ def private(value):
 
 def workspaces_full(conn):
     return conn.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] >= WORKSPACE_CAP
+
+def day_full(conn):
+    """As many new workspaces by sign-up as there can be in 24 hours. Kept in the
+    database, so that a restart or a deletion does not start the count again."""
+    return conn.execute("SELECT COUNT(*) FROM made WHERE at>?", (now(-DAY),)).fetchone()[0] >= NEW_PER_DAY
+
+def domain_full(conn, mailbox):
+    group = mail_group(mailbox)
+    return bool(group) and sum(mail_group(row["mailbox"]) == group for row in conn.execute(
+        "SELECT mailbox FROM workspaces WHERE mailbox IS NOT NULL").fetchall()) >= WORKSPACES_PER_DOMAIN
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a): return None
@@ -1411,7 +1721,7 @@ To create it, open this link and press the button on the page. It works once, fo
 
 {url}/signup/confirm?token={token}
 
-If this was not you, you can ignore this message. No workspace was created, and the address is removed again after the hour.
+If this was not you, you can ignore this message. No workspace was created. The address is removed from the server after about an hour, and from its backups after at most {days} days.
 """)
 KNOWN_MAIL = ("Your bridge workspace", """Somebody asked for a workspace on the agent bridge at {url} with this email address. The address has a workspace already, and there is one for each address, so nothing was changed.
 
@@ -1420,59 +1730,121 @@ If this was you, use the owner key of that workspace. If you lost the key, ask w
 If this was not you, you can ignore this message.
 """)
 
+# To the owner, about what whoever holds the owner key did over HTTP.
+NOTICE_END = """
+
+If this was not you, somebody else has the owner key. Tell whoever runs this server, who can suspend the workspace or replace the key.
+"""
+NOTICE_MAILS = {
+    "/rotate-token": ("The owner key of your bridge workspace was replaced",
+                      "The owner key of your workspace on the agent bridge at {url} was replaced. The old one no longer works." + NOTICE_END),
+    "/owner/export": ("Your bridge workspace is being exported",
+                      "A download of everything in your workspace on the agent bridge at {url} was started." + NOTICE_END),
+    "/owner/delete": ("Your bridge workspace was deleted",
+                      "Your workspace on the agent bridge at {url} was deleted, with everything in it. This cannot be undone. Backups that "
+                      "still hold it are removed after at most {days} days. This is the last message to this address." + NOTICE_END)}
+
 def prune_signups():
     conn = connect()
     try: conn.execute("DELETE FROM signups WHERE expires<=?", (now(),))
     finally: conn.close()
 
+def housekeeping():
+    prune_signups()
+    conn = connect()
+    try:
+        conn.execute("DELETE FROM made WHERE at<=?", (now(-DAY),))
+        meta(conn, "used", now())
+        empty_wal(conn)
+    finally: conn.close()
+
 def sweep_signups():
     """For the start: no address waits for a link that can no longer be used."""
-    prune_signups()
+    housekeeping()
     if signup_on(): return
     conn = connect()
     try: conn.execute("DELETE FROM signups")
     finally: conn.close()
 
-def begin_signup(email, name):
-    """In the mail thread. Problems go to the log, without the address."""
-    if not LIMITS.take(("signup-email", private(email)), SIGNUPS_PER_EMAIL, DAY): return log("sign-up: too many messages to one address")
+class Mail:
+    """What the mail thread knows about the mail service."""
+    failures, paused = 0, 0.0
+
+def mail_paused(): return time.monotonic() < Mail.paused
+
+def deliver(to, subject, body, token=""):
+    """True if the mail service took the message. Stops for an hour when it says
+    that there were too many, or keeps failing: to go on would harm the sender
+    address, and nobody would get a message anyway."""
+    if mail_paused(): return log("message not sent: paused")
+    try: SENDER(to, subject, body.format(url=PUBLIC_URL, token=token, days=BACKUP_DAYS))
+    except Exception as e:
+        code = getattr(e, "code", "")
+        log("sign-up message not sent:" if token else "notice not sent:", type(e).__name__, code)
+        with contextlib.suppress(Exception): e.close()  # the answer, if there was one
+        Mail.failures += 1
+        if code == 429 or Mail.failures >= MAIL_FAILURES:
+            Mail.failures, Mail.paused = 0, time.monotonic() + HOUR
+            log("ALERT: the mail service refuses messages; sign-up and notices stop for an hour")
+        return False
+    Mail.failures = 0
+    return True
+
+def begin_signup(email, network):
+    """In the mail thread. Problems go to the log, without the address. network
+    is where the request came from, see private."""
+    mailbox = mailbox_of(email)
+    one, group = private(mailbox), mail_group(mailbox)
+    full = LIMITS.take_all((
+        (("mail", one, network), MAILS_PER_MAILBOX_NETWORK, DAY), (("mail", one), MAILS_PER_MAILBOX, DAY),
+        (("mail-domain", private(group)), MAILS_PER_DOMAIN if group else sys.maxsize, DAY), ("mails", MAILS_PER_DAY, DAY)))
+    if full is not None:
+        return log("sign-up:", ("too many messages to one address from one network", "too many messages to one address",
+                                "too many messages to one mail domain", "ALERT: all messages of the day are used up")[full])
     token = secrets.token_urlsafe(32)
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        known = conn.execute("SELECT 1 FROM workspaces WHERE email=?", (email,)).fetchone()
+        known = conn.execute("SELECT 1 FROM workspaces WHERE mailbox=?", (mailbox,)).fetchone()
         if not known:
+            if domain_full(conn, mailbox): return log("sign-up: too many workspaces for one mail domain")
             if conn.execute("SELECT COUNT(*) FROM signups").fetchone()[0] >= MAX_PENDING: return log("sign-up: too many open links")
-            conn.execute("INSERT INTO signups VALUES(?,?,?,?)", (token_hash(token), email, name, now(CONFIRM_SECONDS)))
+            conn.execute("INSERT INTO signups VALUES(?,?,?,?)", (token_hash(token), email, mailbox, now(CONFIRM_SECONDS)))
         conn.execute("COMMIT")
-        subject, body = KNOWN_MAIL if known else CONFIRM_MAIL
-        try: SENDER(email, subject, body.format(url=PUBLIC_URL, token=token))
-        except Exception as e:
-            log("sign-up message not sent:", type(e).__name__, getattr(e, "code", ""))
-            with contextlib.suppress(Exception): e.close()  # the answer, if there was one
+        if not deliver(email, *(KNOWN_MAIL if known else CONFIRM_MAIL), token):
             conn.execute("DELETE FROM signups WHERE token_hash=?", (token_hash(token),))
     finally: conn.close()
 
-def serve_signups(jobs):
+def send_notice(path, email): deliver(email, *NOTICE_MAILS[path])
+
+def owner_address(ws):
+    conn = connect()
+    try: row = conn.execute("SELECT email FROM workspaces WHERE id=?", (ws,)).fetchone()
+    finally: conn.close()
+    return row["email"] if row and mail_on() else None
+
+def serve_mail(jobs):
     """The mail thread: one message at a time, so a slow mail service holds up
-    other sign-ups and nothing else."""
+    other messages and nothing else. Also keeps house, with or without mail."""
+    kept, applied = time.monotonic(), time.monotonic()
     while True:
         try: job = jobs.get(timeout=PRUNE_SECONDS)
         except queue.Empty: job = ()
         if job is None: return
         try:
-            prune_signups()
-            if job: begin_signup(*job)
+            if job: prune_signups(); {"sign-up": begin_signup, "notice": send_notice}[job[0]](*job[1:])
+            if time.monotonic() - kept >= PRUNE_SECONDS: kept = time.monotonic(); housekeeping()
+            # Nothing to do in a database that was not replaced, except to take out old lines.
+            if time.monotonic() - applied >= DAY: applied = time.monotonic(); apply_journal()
         except Exception as e: log_exception(e)
 
 def open_signup(conn, hashed):
     row = conn.execute("SELECT * FROM signups WHERE token_hash=?", (hashed,)).fetchone()
     return row if row and hmac.compare_digest(row["token_hash"], hashed) and row["expires"] > now() else None
 
-def confirm_signup(token):
+def confirm_signup(token, name, terms):
     """The new workspace, or None if the link does not work (any more). If there
     is no room the link is not used up: it still works if room comes free in time."""
-    if not CONFIRM_RE.fullmatch(token): return None
     hashed = token_hash(token)
     conn = connect()
     try:
@@ -1482,10 +1854,13 @@ def confirm_signup(token):
         # Everything again, now that nobody else can write.
         row = open_signup(conn, hashed)
         if not row: return None
-        if conn.execute("SELECT 1 FROM workspaces WHERE email=?", (row["email"],)).fetchone(): return None
-        if workspaces_full(conn): raise ToolError("full")
-        made = add_workspace(conn, row["name"], row["email"])
-        conn.execute("DELETE FROM signups WHERE email=?", (row["email"],))
+        if conn.execute("SELECT 1 FROM workspaces WHERE mailbox=?", (row["mailbox"],)).fetchone(): return None
+        if workspaces_full(conn): raise ToolError("All places of the beta are taken")
+        if day_full(conn): raise ToolError("All new places for today are taken")
+        if domain_full(conn, row["mailbox"]): raise ToolError("There are as many workspaces for your mail domain as there can be")
+        made = add_workspace(conn, name, row["email"], row["mailbox"], terms)
+        conn.execute("INSERT INTO made VALUES(?)", (now(),))
+        conn.execute("DELETE FROM signups WHERE mailbox=?", (row["mailbox"],))
         conn.execute("COMMIT")
         return made
     finally: conn.close()
@@ -1510,7 +1885,11 @@ def handle_rpc(key, raw):
     # content_base64 is ever large, and base64 has none of these characters.
     if sum(raw.count(c) for c in (b"[", b"{", b",")) > MAX_PARTS:
         return 400, rpc_error(None, -32600, "the request has too many parts")
-    try: req = json.loads(raw.decode("utf-8"))
+    try:
+        text = raw.decode("utf-8")
+        if isinstance(raw, bytearray): raw.clear()  # one copy less of a large one, whoever else holds it
+        req = json.loads(text)
+        del text
     except (ValueError, RecursionError): return 400, rpc_error(None, -32700, "body is not valid JSON")
     if not isinstance(req, dict): return 400, rpc_error(None, -32600, "body must be one JSON-RPC object")
     rid, method, p = req.get("id"), req.get("method"), req.get("params")
@@ -1535,7 +1914,7 @@ def handle_rpc(key, raw):
         return 200, encode({"jsonrpc": "2.0", "id": rid, "result": out})
     except BadParams as e: return 200, rpc_error(rid, -32602, str(e))
     except ToolError as e: return 200, rpc_error(rid, -32000, str(e))
-    except Unauthorised: return 401, {"error": "unauthorised"}
+    except Unauthorised as e: return e.answer
     except Exception as e:
         log_exception(e)
         return 200, rpc_error(rid, -32603, "internal error")
@@ -1551,11 +1930,16 @@ class Limits:
         self.lock = threading.Lock()
         self.recent, self.active, self.inflight = defaultdict(deque), {}, 0  # recent: (until, amount)
         self.taken = 0
+        self.large, self.working, self.answers = threading.Lock(), threading.BoundedSemaphore(MAX_WORKING), 0
+        self.traffic = {}  # workspace: (until, bytes sent since its day began)
 
     def _live(self, key):
         entries, at = self.recent[key], time.monotonic()
         while entries and entries[0][0] <= at: entries.popleft()
         return entries
+
+    def count(self, key):
+        with self.lock: return len(self._live(key)) if key in self.recent else 0
 
     def take(self, key, limit, seconds=60): return self.take_all(((key, limit, seconds),)) is None
 
@@ -1566,6 +1950,7 @@ class Limits:
             self.taken += 1
             if self.taken % 1000 == 0:  # forget workspaces and addresses that are gone
                 for key in [k for k, e in self.recent.items() if not e or e[-1][0] <= time.monotonic()]: del self.recent[key]
+                for ws in [k for k, (until, _) in self.traffic.items() if until <= time.monotonic()]: del self.traffic[ws]
             for n, (key, limit, _) in enumerate(wanted):
                 if (len(self._live(key)) if key in self.recent else 0) >= limit: return n
             for key, _, seconds in wanted: self.recent[key].append((time.monotonic() + seconds, 1))
@@ -1581,6 +1966,49 @@ class Limits:
                 return 503, "too many large requests on this server, retry in a minute"
             self.active[ws] = (n + 1, total + size, turn)
             self.inflight += shared
+
+    @contextlib.contextmanager
+    def room(self, size):
+        """A place among the few requests of the whole server that are worked on
+        at the same time, and the only one for a large request: parsed and
+        decoded, that takes many times its size. Gives None, or why not."""
+        until, held = time.monotonic() + TURN_SECONDS, []
+        try:
+            for lock in (*((self.large,) if size > SMALL_BODY else ()), self.working):
+                if not lock.acquire(timeout=max(0, until - time.monotonic())):
+                    yield "the server is busy, retry in a minute"; return
+                held.append(lock)
+            yield None
+        finally:
+            for lock in held: lock.release()
+
+    @contextlib.contextmanager
+    def holding(self, size):
+        """While a client takes its answer. Gives False if too many large ones
+        are waiting for that."""
+        size = size if size > BIG_ANSWER else 0
+        with self.lock:
+            fits = self.answers + size <= MAX_ANSWERS or not size
+            if not fits: size = 0
+            self.answers += size
+        try: yield fits
+        finally:
+            with self.lock: self.answers -= size
+
+    def sent(self, ws, size=0):
+        """Bytes sent for a workspace today, size included."""
+        with self.lock:
+            until, total = self.traffic.get(ws, (0, 0))
+            if until <= time.monotonic(): until, total = time.monotonic() + DAY, 0
+            if size: self.traffic[ws] = until, total + size
+            return total + size
+
+    def shrink(self, ws, size):
+        """The body of a request is gone, the request itself is not finished."""
+        with self.lock:
+            n, total, turn = self.active[ws]
+            self.active[ws] = (n, total - size, turn)
+            self.inflight -= size if size > SMALL_BODY else 0
 
     def leave(self, ws, size):
         with self.lock:
@@ -1646,7 +2074,7 @@ HTML = {"Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-refer
                                    "frame-ancestors 'none'; base-uri 'none'"}
 STYLE = """body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:0;color:#16181d;background:#fafafa;line-height:1.55}
 main{max-width:640px;margin:0 auto;padding:48px 20px}label{display:block;margin:14px 0}
-input,button{font:inherit;padding:8px 10px}input{display:block;width:100%;box-sizing:border-box}
+input,button{font:inherit;padding:8px 10px}input{display:block;width:100%;box-sizing:border-box}input.tick{display:inline;width:auto}
 code{overflow-wrap:anywhere;background:#eee;padding:2px 4px}pre{white-space:pre-wrap;background:#eee;padding:10px}"""
 
 def web_page(code, title, *parts):
@@ -1658,27 +2086,51 @@ def web_page(code, title, *parts):
                   f"<style>{STYLE}</style></head>\n<body><main><h1>{esc(title)}</h1>\n{body}\n</main></body></html>\n"
                   ).encode("utf-8"), HTML
 
-SIGNUP_FORM = """<form method="post" action="/signup">
+def agree_box():
+    privacy, terms, version = agreement()
+    return (f'<label><input class="tick" type="checkbox" name="agree" value="{esc(version)}" required> I agree to the '
+            f'<a href="{esc(terms)}">terms</a> and have read the <a href="{esc(privacy)}">privacy page</a> '
+            f"(version {esc(version)})</label>")
+
+def check_agreed(given):
+    version = agreement()[2]
+    if given.get("agree") != version: raise BadParams("tick the box to agree to the terms")
+    return version
+
+def signup_form(): return f"""<form method="post" action="/signup">
 <label>Email address <input name="email" type="email" maxlength="254" autocomplete="email" required></label>
-<label>Name of the workspace <input name="name" maxlength="100" autocomplete="off" required></label>
+{agree_box()}
 <button>Send me the link</button></form>"""
-SIGNUP_FACTS = ("One workspace for each address. Your address is stored with the workspace until you delete it. If you do "
-                "not use the link, address and name are removed again after about an hour.")
+def signup_facts(): return (
+    f"One workspace for each mailbox: what follows a + in the address does not count. At most {WORKSPACES_PER_DOMAIN} for one mail "
+    "domain, except at large mail providers. Your address is stored with the workspace until you delete it. If you do not use the "
+    f"link, the address is removed from the server after about an hour, and from its backups after at most {BACKUP_DAYS} days.")
 BUSY = "Please try again in a minute."
 
 def signup_page(): return web_page(200, "Get a workspace", "This is a beta. We send a link to your address, and the "
-                                   "workspace is created when you confirm it.", SIGNUP_FORM, SIGNUP_FACTS)
-def closed_page(): return web_page(503, "Sign-up is closed for now", "All places of the beta are taken. Places come "
-                                   "free when a workspace is deleted.")
+                                   "workspace is created when you confirm it.", signup_form(), signup_facts())
+def closed_page(why="All places of the beta are taken. Places come free when a workspace is deleted."):
+    return web_page(503, "Sign-up is closed for now", why)
+
+def draft_page(path):
+    """The draft as it is, with its marks: nobody should take it for finished."""
+    with open(os.path.join(BASE, "legal", DRAFTS[path]), "rb") as f: draft = f.read().decode("utf-8")
+    return web_page(200, "Draft: " + path[1:], f"This is a draft, version {esc(draft_version())}.", f"<pre>{esc(draft)}</pre>")
+
+def confirm_form(token):
+    """The name is asked for here and not before, so that it comes from whoever
+    reads the mailbox, and not from anybody who knows the address."""
+    return ('<form method="post" action="/signup/confirm">'
+            f'<input type="hidden" name="token" value="{esc(token)}">\n'
+            '<label>Name of the workspace <input name="name" maxlength="100" autocomplete="off" required></label>\n'
+            f"{agree_box()}\n<button>Create the workspace</button></form>")
 
 def confirm_page(query):
     """Changes nothing and looks nothing up: mail programs open links by themselves."""
     token = (parse_qs(query).get("token") or [""])[0]
     if not CONFIRM_RE.fullmatch(token): return web_page(400, "This link is not complete", "Open the link from the email again, or copy all of it.")
     return web_page(200, "Create your workspace", "Press the button to create it. The next page shows the owner key of "
-                    "the workspace, once. Have a password manager ready.",
-                    f'<form method="post" action="/signup/confirm"><input type="hidden" name="token" value="{esc(token)}">'
-                    "<button>Create the workspace</button></form>")
+                    "the workspace, once. Have a password manager ready.", confirm_form(token))
 
 def welcome_page(made):
     return web_page(200, "Your workspace is ready", f"Name: <strong>{esc(made['name'])}</strong>",
@@ -1699,7 +2151,7 @@ def form_fields(raw):
 class H(BaseHTTPRequestHandler):
     # HTTP/1.0 responses: one request per connection.
     server_version, sys_version = "bridge", ""
-    answered = False
+    answered, warned = False, False
     def log_message(self, *x): pass
 
     def setup(self):
@@ -1712,6 +2164,9 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self): self._guarded(self._get)
 
     def _guarded(self, inner):
+        if TRUST_PROXY == "off" and not H.warned and (self.headers.get("X-Forwarded-For") or self.headers.get("Forwarded")):
+            H.warned = True
+            log("ALERT: requests come through a proxy, but BRIDGE_TRUST_PROXY is off: everybody counts as one address for sign-up")
         try: inner()
         except (ConnectionError, socket.timeout): self.close_connection = True
         except Exception as e:
@@ -1719,8 +2174,11 @@ class H(BaseHTTPRequestHandler):
             if not self.answered: self._send(500, {"error": "internal error"})
 
     def _bearer(self):
-        scheme, _, given = (self.headers.get("Authorization") or "").partition(" ")
-        return given.strip() if scheme.lower() == "bearer" else ""
+        """In one form only, the one that the proxy counts by: a second way to
+        write the same key would have a count of its own there."""
+        given = self.headers.get_all("Authorization") or [""]
+        m = re.fullmatch(r"Bearer +([\x21-\x7e]+)", given[0], re.I)
+        return m[1] if m and len(given) == 1 else ""
 
     def _length(self):
         """Declared body size, or None if there is no usable Content-Length."""
@@ -1737,8 +2195,10 @@ class H(BaseHTTPRequestHandler):
     def _body(self, length, seconds=None):
         """The body, only ever read after the key and the length are checked."""
         self.reader.allow(seconds or BODY_SECONDS, length)
-        raw = self.rfile.read(length)
-        if len(raw) == length: return raw
+        raw, got = bytearray(length), 0  # filled in place: read() needs twice the size for a moment
+        with memoryview(raw) as view:
+            while got < length and (n := self.rfile.readinto(view[got:])): got += n
+        if got == length: return raw
         self._refuse(400, "incomplete body")
 
     def _post(self):
@@ -1751,7 +2211,10 @@ class H(BaseHTTPRequestHandler):
         if not key: return
         def work(raw):
             # Checked again: the key can have been replaced meanwhile.
-            return handle_rpc(key, raw) if who_is(self._bearer()) == key else (401, {"error": "unauthorised"})
+            if who_is(self._bearer()) != key: return Unauthorised.answer
+            with LIMITS.room(len(raw)) as busy: answer = (503, {"error": busy}) if busy else handle_rpc(key, raw)
+            LIMITS.sent(key.ws, len(answer[1] or b"") if isinstance(answer[1], bytes) else 0)
+            return answer
         self._share(key.ws, MAX_WORKSPACE_REQUESTS, self._length(), MAX_BODY, work)
 
     def _share(self, share, most, length, longest, work, seconds=None, cpu=None, refuse=None):
@@ -1767,7 +2230,10 @@ class H(BaseHTTPRequestHandler):
             if raw is None: return
             with LIMITS.turn(share, cpu) as busy: answer = refuse(429, busy) if busy else work(raw)
             del raw
-            self._send(*answer)
+            LIMITS.shrink(share, length); length = 0
+            with LIMITS.holding(len(answer[1]) if isinstance(answer[1], bytes) else 0) as fits:
+                if not fits: answer = refuse(503, "the call was carried out, but too many large answers wait on this server; read the result in a minute")
+                self._send(*answer)
         finally: LIMITS.leave(share, length)
 
     def _agent(self):
@@ -1776,8 +2242,10 @@ class H(BaseHTTPRequestHandler):
         there, and nothing an agent reads can then reach what it can do."""
         key = who_is(self._bearer())
         if not key: self._refuse(401, "unauthorised")
+        elif key.suspended: self._refuse(*Suspended.answer)
         elif not key.agent: self._refuse(403, "this is the owner key; agents use a key of their own")
         elif not LIMITS.take(key.ws, RATE_LIMIT): self._refuse(429, "rate limit, retry in a minute")
+        elif LIMITS.sent(key.ws) >= MAX_SENT: self._refuse(429, "this workspace used up its downloads for a day")
         else: return key
 
     def _owner(self, path, post):
@@ -1786,6 +2254,7 @@ class H(BaseHTTPRequestHandler):
         cannot talk it into this as easily, and keys do not end up in a chat."""
         key = who_is(self._bearer())
         if not key: return self._refuse(401, "unauthorised")
+        if key.suspended: return self._refuse(*Suspended.answer)
         if key.agent: return self._refuse(403, "the owner key of the workspace is needed")
         if not LIMITS.take(("owner", key.ws), OWNER_RATE): return self._refuse(429, "rate limit, retry in a minute")
         if path == "/owner/export": return self._export(key)
@@ -1799,13 +2268,26 @@ class H(BaseHTTPRequestHandler):
                     # Nothing else is accepted, so nobody can believe that another workspace was named.
                     if not isinstance(req, dict) or set(req) != {"name"}:
                         raise BadParams("body must be a JSON object with name and nothing else")
+                # Before the change: a deletion takes the address with it.
+                to = owner_address(key.ws) if path in NOTICE_MAILS else None
                 code, out = OWNER_POSTS[path](key, req.get("name"))
-            except Unauthorised: return 401, {"error": "unauthorised"}
+                self._notify(path, key.ws, to)
+            except Unauthorised as e: return e.answer
             except BadParams as e: return 400, {"error": str(e)}
             except ToolError as e: return 409, {"error": str(e)}
             log(path, "for workspace", key.ws)
             return code, out
         self._share(("owner", key.ws), MAX_OWNER_REQUESTS, self._length() if post else 0, MAX_ADMIN_BODY, work)
+
+    def _notify(self, path, ws, to):
+        """Leave a message for the mail thread. Whether it can be sent changes
+        nothing about what was done."""
+        if not to: return
+        full = LIMITS.take_all(((("notice", path, ws), NOTICES_PER_WORKSPACE, DAY), (("notices", path), NOTICES_PER_DAY, DAY)))
+        try:
+            if full is not None: raise queue.Full
+            self.server.jobs.put_nowait(("notice", path, to))
+        except queue.Full: log("notice not sent, too many:", path, "for workspace", ws)
 
     def _export(self, key):
         """Has its own share, because it can take minutes: the owner can go on
@@ -1819,8 +2301,9 @@ class H(BaseHTTPRequestHandler):
                 with LIMITS.turn(share) as busy:
                     if busy: return self._refuse(429, busy)
                     try: allow_export(key)
-                    except Unauthorised: return self._refuse(401, "unauthorised")
+                    except Unauthorised as e: return self._refuse(*e.answer)
                     except ToolError as e: return self._refuse(429, str(e))
+                    self._notify("/owner/export", key.ws, owner_address(key.ws))
                     log("/owner/export for workspace", key.ws)
                     self.answered = True
                     self.send_response(200)
@@ -1838,17 +2321,19 @@ class H(BaseHTTPRequestHandler):
                 LIMITS.leave("exports", 0)
         finally: LIMITS.leave(share, 0)
 
-    def address(self):
-        """Where a request comes from, for counting sign-ups. An IPv6 user has a
-        whole /64 network, so that counts as one."""
+    def networks(self):
+        """Where a request comes from, for counting sign-ups: the network that one
+        customer has, and the range around it. Many customers get a whole IPv6
+        /56 to themselves, so a /64 would be too small to count by."""
         given = self.client_address[0]
         if TRUST_PROXY == "on":
             # The last one is from the proxy itself, the ones before from the client.
             given = ",".join(self.headers.get_all("X-Forwarded-For") or [""]).rpartition(",")[2].strip()
         try: ip = ipaddress.ip_address(given)
-        except ValueError: return "unknown"
+        except ValueError: return "unknown", "unknown"
         ip = getattr(ip, "ipv4_mapped", None) or ip
-        return str(ip) if ip.version == 4 else str(ipaddress.IPv6Address(int(ip) >> 64 << 64))
+        kind, sizes = (ipaddress.IPv4Network, (32, 24)) if ip.version == 4 else (ipaddress.IPv6Network, (56, 48))
+        return tuple(str(kind((int(ip), size), strict=False)) for size in sizes)
 
     def _public(self, path, post):
         """The sign-up pages. All strangers together have one small share."""
@@ -1859,38 +2344,57 @@ class H(BaseHTTPRequestHandler):
         def work(raw):
             if path == "/signup": return self._signup(raw) if post else self._form()
             if not post: return confirm_page(self.path.partition("?")[2])
-            try: made = confirm_signup(form_fields(raw).get("token", ""))
-            except BadParams: made = None
-            except ToolError: return web_page(503, "Sign-up is closed for now", "All places of the beta are taken, so your workspace was "
-                                              "not created. Your link still works until its hour is over, if a place comes free.")
+            made, given = None, {}
+            with contextlib.suppress(BadParams): given = form_fields(raw)
+            token, near = given.get("token", ""), ("made", private(self.networks()[0]))
+            if CONFIRM_RE.fullmatch(token):
+                try:
+                    name, terms = check_workspace_name(given.get("name")), check_agreed(given)
+                    if LIMITS.count(near) >= NEW_PER_NETWORK: raise ToolError("There were several new workspaces from your network today")
+                    made = confirm_signup(token, name, terms)
+                except BadParams as e: return web_page(400, "Please check the form", esc(str(e)) + ".", confirm_form(token))
+                except ToolError as e: return closed_page(f"{e}, so your workspace was not created. Your link still works until its "
+                                                          "hour is over, if that changes.")
             if not made: return web_page(410, "This link does not work", "It was used already, or its hour is over. "
                                          '<a href="/signup">Ask for a new one</a>.')
+            LIMITS.take(near, sys.maxsize, DAY)
             log("sign-up confirmed, workspace", made["workspace_id"])
             return welcome_page(made)
         self._share("sign-up", MAX_PUBLIC_REQUESTS, self._length() if post else 0, MAX_FORM, work, PUBLIC_SECONDS,
                     PUBLIC_CPU_SECONDS, lambda code, _: web_page(code, "That did not work", BUSY))
 
-    def _full(self):
+    def _closed(self):
+        """The page that says why nobody can sign up now, or None."""
         conn = connect()
-        try: return workspaces_full(conn)
+        try:
+            if workspaces_full(conn): return closed_page()
+            if day_full(conn): return closed_page("All new places for today are taken. Please try again tomorrow.")
         finally: conn.close()
 
-    def _form(self): return closed_page() if self._full() else signup_page()
+    def _form(self): return self._closed() or signup_page()
 
     def _signup(self, raw):
         """Everything here is the same whether or not the address is known. The
-        mail thread finds that out later, see serve_signups."""
+        mail thread finds that out later, see begin_signup."""
         try:
             given = form_fields(raw)
-            email, name = check_email(given.get("email")), check_workspace_name(given.get("name"))
-        except BadParams as e: return web_page(400, "Please check the form", esc(str(e)) + ".", SIGNUP_FORM, SIGNUP_FACTS)
-        if self._full(): return closed_page()
-        full = LIMITS.take_all(((("sign-up", private(self.address())), SIGNUPS_PER_ADDRESS, HOUR), ("sign-ups", SIGNUPS_TOTAL, HOUR)))
+            email = check_email(given.get("email")); check_agreed(given)
+        except BadParams as e: return web_page(400, "Please check the form", esc(str(e)) + ".", signup_form(), signup_facts())
+        closed = self._closed()
+        if closed: return closed
+        near, wide = map(private, self.networks())
+        busy = web_page(503, "Sign-up is busy", "Please try again later.")
+        if mail_paused(): return busy
+        full = LIMITS.take_all((
+            (("sign-up", near), SIGNUPS_PER_NETWORK, HOUR), (("sign-up-day", near), SIGNUPS_PER_NETWORK_DAY, DAY),
+            (("sign-up-range", wide), SIGNUPS_PER_RANGE, DAY), ("sign-ups", SIGNUPS_TOTAL, HOUR)))
         if full == 0: return web_page(429, "Too many requests", "There were several from your network. Please try again in an hour.")
+        if full in (1, 2): return web_page(429, "Too many requests", "There were many from your network. Please try again tomorrow.")
         try:
-            if full: raise queue.Full
-            self.server.jobs.put_nowait((email, name))
-        except queue.Full: return web_page(503, "Sign-up is busy", "Please try again later.")
+            # The places behind these are for messages to owners.
+            if full or self.server.jobs.qsize() >= MAX_WAITING: raise queue.Full
+            self.server.jobs.put_nowait(("sign-up", email, near))
+        except queue.Full: return busy
         return web_page(200, "Check your email", "If the address can be used, a message is on its way. The link in it "
                         "works for one hour. Nothing there after a few minutes? Look in the spam folder, or try again.")
 
@@ -1923,6 +2427,7 @@ class H(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"): return self._page()
         if path == "/health": return self._send(200, {"ok": True})
         if path in ("/signup", "/signup/confirm"): return self._public(path, False)
+        if path in DRAFTS and SERVE_DRAFTS == "on": return self._send(*draft_page(path))
         if path in ("/owner/agents", "/owner/export"): return self._owner(path, False)
         if path.startswith("/files/") or path.rstrip("/") == "/mcp":
             key = self._agent()
@@ -1954,11 +2459,12 @@ class H(BaseHTTPRequestHandler):
             found = bool(FILE_RE.fullmatch(name)) and (not m[2] or name == wanted)
             w.record("call", w.agent, "file-download", "ok" if found else "refused", {"id": m[1]} if found else {})
             conn.execute("COMMIT")
-        except Unauthorised: return self._refuse(401, "unauthorised")
+        except Unauthorised as e: return self._refuse(*e.answer)
         finally: conn.close()
         if not found: return self._send(404, {"error": "not found"})
         try: f = open(w.path(name), "rb")
         except FileNotFoundError: return self._send(404, {"error": "not found"})
+        LIMITS.sent(key.ws, os.fstat(f.fileno()).st_size)
         with f: self._send(200, f, {"Content-Type": "application/octet-stream",
                                     "Content-Disposition": f'attachment; filename="{name}"',
                                     "Content-Security-Policy": "default-src 'none'; sandbox"})
@@ -2014,9 +2520,10 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, address):
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        self.jobs = queue.Queue(MAX_WAITING)
+        self.jobs = queue.Queue(MAX_WAITING + MAX_NOTICES)
         super().__init__(address, H)
-        if signup_on(): threading.Thread(target=serve_signups, args=(self.jobs,), daemon=True).start()
+        self.mailer = threading.Thread(target=serve_mail, args=(self.jobs,), daemon=True)
+        self.mailer.start()
 
     def server_close(self):
         super().server_close()
@@ -2045,27 +2552,41 @@ def missing_database(command):
     if os.path.exists(DB_PATH) or (command == "create-workspace" and os.environ.get("BRIDGE_DB")): return None
     return f"there is no database at {DB_PATH}; set BRIDGE_DB to the one that the server uses"
 
+COMMANDS = {  # what it does, what it needs, fewest and most arguments
+    "create-workspace": (create_workspace, '"name"', 1, 1), "rotate-token": (rotate_token, "<workspace id>", 1, 1),
+    "reset-limits": (reset_limits, "<workspace id>", 1, 1), "list-workspaces": (list_workspaces, "[email address]", 0, 1),
+    "suspend-workspace": (suspend_workspace, "<workspace id>", 1, 1), "unsuspend-workspace": (unsuspend_workspace, "<workspace id>", 1, 1),
+    "delete-workspace": (remove_workspace, "<workspace id>", 1, 1), "apply-journal": (apply_journal, "", 0, 0),
+    "new-journal": (new_journal, "", 0, 0)}
+
 def main(argv):
     os.umask(0o077)
-    commands = {"create-workspace": create_workspace, "rotate-token": rotate_token, "reset-limits": reset_limits}
-    if argv and (len(argv) != 2 or argv[0] not in commands):
-        sys.exit('usage: server.py [create-workspace "name" | rotate-token <workspace id> | reset-limits <workspace id>]')
-    problem = (missing_database(argv[0]) if argv else config_error()) or init_db()
+    command, given = (argv[0], argv[1:]) if argv else ("", [])
+    if argv and (command not in COMMANDS or not COMMANDS[command][2] <= len(given) <= COMMANDS[command][3]):
+        sys.exit("usage: server.py [" + " | ".join(f"{name} {needs}".strip() for name, (_, needs, *_) in COMMANDS.items()) + "]")
+    problem = (missing_database(command) if argv else config_error()) or init_db(command == "new-journal")
     if problem: sys.exit(f"refusing to {'run' if argv else 'start'}: {problem}")
     if argv:
         log("database:", DB_PATH)
-        try: return print(json.dumps(commands[argv[0]](argv[1]), indent=2, ensure_ascii=False))
-        except (BadParams, ToolError) as e: sys.exit(str(e))
+        try: return print(json.dumps(COMMANDS[command][0](*given), indent=2, ensure_ascii=False))
+        except (BadParams, ToolError, JournalError) as e: sys.exit(str(e))
     port = int(os.environ.get("PORT", "8765"))
     # This machine only, unless BRIDGE_HOST says otherwise.
     host = os.environ.get("BRIDGE_HOST", "").strip() or "127.0.0.1"
     server = Server((host, port))
+    apply_journal()  # before anything is served
     sweep_files()
     sweep_signups()
     print(f"{SERVICE} v{VERSION} on {host}:{port}", flush=True)
     unset = [name for name, value in (("RESEND_API_KEY", RESEND_API_KEY), ("SIGNUP_FROM_EMAIL", SIGNUP_FROM),
-                                      ("PUBLIC_BASE_URL", PUBLIC_URL)) if not value]
-    log("sign-up is off, not set: " + ", ".join(unset) if unset else f"sign-up is on, up to {WORKSPACE_CAP} workspaces")
+                                      ("PUBLIC_BASE_URL", PUBLIC_URL),
+                                      *(() if SERVE_DRAFTS == "on" else (("PRIVACY_URL", PRIVACY_URL), ("TERMS_URL", TERMS_URL),
+                                                                          ("TERMS_VERSION", TERMS_VERSION)))) if not value]
+    log("sign-up is off, not set: " + ", ".join(unset) if unset else
+        f"sign-up is on, up to {WORKSPACE_CAP} workspaces, {NEW_PER_DAY} new ones a day")
+    if SERVE_DRAFTS == "on": log("the pages /privacy and /terms are DRAFTS with placeholders (BRIDGE_SERVE_DRAFT_TERMS)")
+    if signup_on() and TRUST_PROXY == "off":
+        log("BRIDGE_TRUST_PROXY is off: behind a proxy, everybody would count as one address for sign-up")
     if host not in ("127.0.0.1", "localhost"):
         log("this is plain HTTP and other machines can reach it: put an HTTPS proxy in front")
     try: server.serve_forever()
