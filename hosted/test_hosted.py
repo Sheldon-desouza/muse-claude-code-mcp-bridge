@@ -19,7 +19,7 @@ ADMIN = "test-only-admin-" + "x" * 32
 FAKE, FAKE_OWNER = "brg_agent_" + "x" * 43, "brg_owner_" + "x" * 43
 MAIL = {"RESEND_API_KEY": "test-only-mail-key", "SIGNUP_FROM_EMAIL": "Bridge <no-reply@example.com>",
         "PUBLIC_BASE_URL": "https://bridge.example.com", "PRIVACY_URL": "https://example.com/privacy",
-        "TERMS_URL": "https://example.com/terms", "TERMS_VERSION": "test-1"}
+        "TERMS_URL": "https://example.com/terms", "TERMS_VERSION": "test-1", "BRIDGE_TRUST_PROXY": "off"}
 MISSING = "0123456789abcdef"  # a well-formed id that does not exist
 
 
@@ -669,7 +669,7 @@ class Requests(Case):
 
     def test_unusable_length(self):
         for line in ("Content-Length: -1", "Content-Length: abc", "Content-Length: 1e3", "X: y",
-                     "Transfer-Encoding: chunked", "Content-Length: 5\r\nTransfer-Encoding: chunked"):
+                     "Transfer-Encoding: chunked", "Content-Length: 5\r\nTransfer-Encoding: chunked", "Content-Length: 5\r\nContent-Length: 5"):
             with self.b.open(f"POST /mcp HTTP/1.1\r\nAuthorization: Bearer {self.a}\r\n{line}\r\n\r\n") as s:
                 self.assertEqual(read_all(s).split()[1], b"411", line)
         self.assertEqual([x for x in self.b.logged if " for workspace " not in x], [])
@@ -1128,7 +1128,8 @@ class Process(unittest.TestCase):
         for env, reason in (({}, "is not set"), ({"BRIDGE_ADMIN_TOKEN": "  "}, "is not set"),
                             ({"BRIDGE_ADMIN_TOKEN": "x" * 31}, "too short"),
                             ({"BRIDGE_ADMIN_TOKEN": "x y" * 20}, "printable ASCII"),
-                            ({"BRIDGE_ADMIN_TOKEN": FAKE}, "workspace key"),
+                            ({"BRIDGE_ADMIN_TOKEN": FAKE}, "workspace key"), ({"BRIDGE_ADMIN_TOKEN": "ab12" * 10}, "repeats a few characters"),
+                            ({"BRIDGE_ADMIN_TOKEN": ADMIN, **MAIL, "BRIDGE_TRUST_PROXY": ""}, "BRIDGE_TRUST_PROXY must be set"),
                             ({"BRIDGE_ADMIN_TOKEN": ADMIN, "BRIDGE_TRUST_PROXY": "yes"}, "BRIDGE_TRUST_PROXY"),
                             ({"BRIDGE_ADMIN_TOKEN": ADMIN, "BETA_WORKSPACE_CAP": "-1"}, "BETA_WORKSPACE_CAP"),
                             ({"BRIDGE_ADMIN_TOKEN": ADMIN, **MAIL, "PUBLIC_BASE_URL": "http://bridge.example.com"}, "PUBLIC_BASE_URL"),
@@ -1172,8 +1173,9 @@ class Process(unittest.TestCase):
         proc = subprocess.Popen([sys.executable, "-I", "-B", SERVER], env=self.env(BRIDGE_ADMIN_TOKEN=ADMIN, **MAIL),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
-            lines = [proc.stdout.readline(), proc.stdout.readline()]
-            self.assertIn("sign-up is on, up to 50 workspaces", lines[1])
+            lines = [proc.stdout.readline() for _ in range(3)]
+            self.assertRegex("".join(lines), r"journal of withdrawals: 0 entries that count, the last one from \d{4}-.* \(journal\)")  # S4-07: to compare after a restore
+            self.assertIn("sign-up is on, up to 50 workspaces", "".join(lines))
             self.assertNotIn(MAIL["RESEND_API_KEY"], "".join(lines))
             for path, part in (("/signup", b"<form"), ("/signup/confirm?token=" + "x" * 43, b"<form"), ("/", b"Work in progress")):
                 conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -1552,7 +1554,7 @@ class Deletion(Case):
         self.assertEqual(self.b.http("GET", f"/files/{self.files[self.other]['id']}", self.other)[2], b"Sesame-file")
         # What is kept: a random id and a time.
         with open(self.b.m.JOURNAL) as f: _, line = map(json.loads, f)
-        self.assertEqual((set(line), line["op"], line["ws"]), ({"id", "at", "op", "ws"}, "delete", self.a.id))
+        self.assertEqual((set(line), line["op"], line["ws"]), ({"id", "at", "op", "ws", "sum"}, "delete", self.a.id))
 
     def test_deleted_text_is_not_left_in_the_database_file(self):
         self.assertEqual(self.delete("B", self.other.owner)[0], 200)
@@ -1919,10 +1921,10 @@ class SignupLimits(SignupCase):
     def test_forms_of_an_address(self):
         m = self.b.m
         for given, one in (("You+tag@Example.com", "you@example.com"), ("a.b+c+d@GMAIL.com", "ab@gmail.com"), ("a.b@googlemail.com", "ab@gmail.com"),
-                           ("a.b@example.com", "a.b@example.com"), ("+x@example.com", "@example.com")):
+                           ("a.b@example.com", "a.b@example.com"), ("Name-tag@yahoo.co.uk", "name@yahoo.co.uk"), ("a-b@example.com", "a-b@example.com"), ("+x@example.com", "@example.com")):
             self.assertEqual(m.mailbox_of(given), one)
         for mailbox, group in (("a@x.y.example.com", "example.com"), ("a@x.example.co.uk", "example.co.uk"), ("a@co.uk", "co.uk"),
-                               ("a@gmail.com", ""), ("a@mail.example.de", "example.de")):
+                               ("a@gmail.com", ""), ("a@pm.me", ""), ("a@yahoo.com.au", ""), ("a@fastmail.com", ""), ("a@mail.example.de", "example.de")):
             self.assertEqual(m.mail_group(mailbox), group)
 
     def test_one_mailbox_gets_one_workspace_and_two_messages(self):
@@ -2123,7 +2125,11 @@ class Journal(Case):
     def start(self): return self.b.m.init_db() or self.b.m.apply_journal()
     def ping(self, key): return self.b.http("POST", "/mcp", key, {"id": 1, "method": "ping"})[0]
     def journal(self):
-        with open(self.b.m.JOURNAL) as f: return [json.loads(x) for x in f]
+        with open(self.b.m.JOURNAL) as f: return [{k: v for k, v in json.loads(x).items() if k != "sum"} for x in f]
+    def edit(self, change):
+        """Put back the journal with its lines changed."""
+        with open(self.b.m.JOURNAL, "rb") as f: lines = f.read().splitlines(True)
+        with open(self.b.m.JOURNAL, "wb") as f: f.write(b"".join(change(lines)))
 
     def test_the_full_cycle(self):
         self.artifact(self.other, content_base64=b64(b"Sesame")); third = self.b.workspace("Third")
@@ -2184,15 +2190,51 @@ class Journal(Case):
         self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 200)
 
     def test_a_line_that_was_cut_off(self):
-        with open(self.b.m.JOURNAL, "a") as f: f.write('{"id":"x","at":"2')
-        self.b.owner(self.a.owner, "/owner/delete", "A")
-        _, lines = self.b.m.read_journal()
-        self.assertEqual([x["ws"] for x in lines], [self.a.id]); self.assertIn("ALERT: 1 lines", " ".join(self.b.logged))
+        """The process died while it wrote: that was never carried out."""
+        m = self.b.m; self.b.owner(self.other.owner, "/owner/delete", "B")
+        with open(m.JOURNAL, "a") as f: f.write('{"id":"x","at":"2')
+        # Nothing is withdrawn after a line that cannot be read, or the damage would be in the middle.
+        self.assertEqual(self.b.owner(self.a.owner, "/owner/delete", "A")[0], 500); self.assertIn("ALERT: the last line of the journal", " ".join(self.b.logged))
+        self.assertEqual(self.start(), {"applied": {}, "folders_left": 0}); self.assertIn("in the middle of a line", " ".join(self.b.logged))
+        with open(m.JOURNAL + ".damaged") as f: self.assertEqual(f.read(), '{"id":"x","at":"2\n')
+        self.assertEqual(self.b.owner(self.a.owner, "/owner/delete", "A")[0], 200)
+        self.assertEqual([x["ws"] for x in m.read_journal()[1]], [self.other.id, self.a.id])
+
+    def test_half_a_line_for_want_of_space(self):
+        m, real = self.b.m, os.write
+        class Full:
+            def __getattr__(self, name): return getattr(os, name)
+            def write(self, fd, data): return real(fd, data[:20])
+        m.os = Full()
+        try: self.assertEqual(self.b.owner(self.a.owner, "/owner/delete", "A")[0], 500)
+        finally: m.os = os
+        self.assertEqual((len(self.journal()), self.ping(self.a.agents["muse"])), (1, 200))
+        self.assertEqual(self.b.owner(self.a.owner, "/owner/delete", "A")[0], 200); self.assertEqual(self.start(), {"applied": {}, "folders_left": 0})
+
+    def test_a_damaged_journal_is_refused(self):
+        """S4-07: it was accepted, and what was deleted worked again after a restore."""
+        m, n = self.b.m, 0
+        self.b.owner(self.a.owner, "/owner/agents/revoke", "muse"); self.b.owner(self.other.owner, "/owner/delete", "B"); self.b.owner(self.a.owner, "/owner/agents/revoke", "claude-code")
+        with open(m.JOURNAL, "rb") as f: whole = f.read()
+        voided = lambda x: json.dumps({"id": MISSING, "at": m.now(), "op": "void", "of": json.loads(x[2])["id"]}).encode() + b"\n"
+        newer = lambda x: json.dumps(m.seal({"id": MISSING, "at": m.now(), "op": "rename", "ws": self.a.id}, json.loads(x[3])["sum"])).encode() + b"\n"
+        for change in (lambda x: [*x[:2], b"garbage\n", *x[3:]], lambda x: [*x[:2], *x[3:]], lambda x: [*x[:2], x[2].replace(self.other.id.encode(), MISSING.encode()), x[3]],
+                       lambda x: [*x, voided(x)], lambda x: [*x, newer(x)], lambda x: [x[0], x[2], x[1], x[3]], lambda x: [*x[:3], b"\n", x[3]], lambda x: [*x, x[3][:40] + b"\n"]):
+            self.edit(change); said = m.init_db(); n += 1
+            self.assertIn("journal of withdrawals", said or "", n); self.assertIn("of the journal", said)
+            with self.assertRaises(m.JournalError): m.apply_journal()
+            with open(m.JOURNAL, "wb") as f: f.write(whole)
+        self.assertIsNone(m.init_db())
+        # Without its last line it is taken: that cannot be told, so the start says what the last one is.
+        self.edit(lambda x: [*x[:2], b"garbage\n", *x[3:]])
+        self.assertIsNone(m.init_db(True)); self.assertEqual([x["op"] for x in m.read_journal()[1]], ["revoke"]); self.assertIn("goes on with the 2 lines", " ".join(self.b.logged))
+        self.assertEqual(sum(".damaged-" in x for x in os.listdir(self.b.tmp.name)), 1); self.assertIsNone(m.init_db())
 
     def test_a_database_needs_its_own_journal(self):
         m, path = self.b.m, self.b.m.JOURNAL
         with open(path) as f: mine = f.read()
-        for text in (None, "", "not a journal\n", mine.replace(self.journal()[0]["id"], MISSING)):
+        another = json.dumps(m.seal({**self.journal()[0], "id": MISSING}, "")) + "\n"
+        for text in (None, "", "not a journal\n", mine.replace(self.journal()[0]["id"], MISSING), another):
             os.unlink(path)
             if text is not None:
                 with open(path, "w") as f: f.write(text)
@@ -2275,8 +2317,12 @@ class Suspension(Case):
         def run(*args): return subprocess.run([sys.executable, SERVER, *args], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(len(json.loads(run("list-workspaces").stdout)), 2)
         self.assertEqual(run("suspend-workspace", self.a.id).returncode, 0); self.assertEqual(self.b.http("POST", "/mcp", self.a, b"{}")[0], 403)
+        # S4-17: first it says what it would delete.
+        for more in ((), ("yes",)):
+            got = run("delete-workspace", self.a.id, *more); self.assertEqual((got.returncode, self.a.id in got.stderr, "nothing was deleted" in got.stderr), (1, True, True))
+        self.assertIn("not found", run("delete-workspace", MISSING).stderr)
         self.assertEqual(run("unsuspend-workspace", self.a.id).returncode, 0); self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 200)
-        self.assertEqual(json.loads(run("delete-workspace", self.a.id).stdout)["deleted"], True); self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 401)
+        self.assertEqual(json.loads(run("delete-workspace", self.a.id, "confirm").stdout)["deleted"], True); self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 401)
         self.assertEqual(json.loads(run("apply-journal").stdout), {"applied": {}, "folders_left": 0})
         for wrong in (("delete-workspace",), ("suspend-workspace", "a", "b", "c"), ("list-workspaces", "a", "b"), ("apply-journal", "x"), ("nothing",)):
             self.assertIn("usage", run(*wrong).stderr)
@@ -2372,6 +2418,17 @@ class BlockedAddresses(BlockCase):
                      "/apple-touch-icon-precomposed.png", "/register"):
             for _ in range(25): self.assertEqual(self.at(self.BAD_IP, "GET", path)[0], 404)
         self.assertEqual((dict(self.guard.addresses), self.blocks()), ({}, []))
+
+    def test_a_web_page_cannot_get_its_visitor_blocked(self):
+        """S4-11: pictures that do not exist, and what browsers ask before a request."""
+        self.b.m.BLOCK_BAD_REQUESTS = 20
+        for _ in range(25): self.assertEqual(self.at(self.BAD_IP, "GET", "/nothing.png", Sec_Fetch_Site="cross-site")[0], 404); self.at(self.BAD_IP, "OPTIONS", "/mcp")
+        self.assertEqual(self.blocks(), [])
+        # A wrong key always counts, and so does the same without that header.
+        for _ in range(20): self.at(self.BAD_IP, token=FAKE, body=b"{}", Sec_Fetch_Site="cross-site")
+        self.assertEqual(len(self.blocks()), 1)
+        for _ in range(20): self.at(self.W_IP, "GET", "/nothing.png", Sec_Fetch_Site="same-origin")
+        self.assertEqual(len(self.blocks()), 2)
 
     def test_blocked_requests_are_cheap_and_change_nothing(self):
         self.guess(20); before, m, opened, real = self.rows("SELECT * FROM blocks"), self.b.m, [], self.b.m.connect
@@ -3014,7 +3071,7 @@ class Proxy(Case):
 class SignupOff(unittest.TestCase):
     """Beta ledger 3: off unless all three settings are there."""
     def test_without_the_settings(self):
-        for missing in ((), *([k] for k in MAIL), MAIL):
+        for missing in ((), *([k] for k in MAIL if k != "BRIDGE_TRUST_PROXY"), MAIL):  # without that one it does not start
             b = Bridge({k: v for k, v in MAIL.items() if k not in missing} if missing else {})
             try:
                 for method, path in (("GET", "/signup"), ("POST", "/signup"), ("GET", "/signup/confirm?token=" + "x" * 43), ("POST", "/signup/confirm")):

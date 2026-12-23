@@ -12,7 +12,8 @@ workspace data goes through Workspace.sql, which refuses to run one that is not
 limited to the workspace the key belongs to.
 
 Sign-up is off unless RESEND_API_KEY, SIGNUP_FROM_EMAIL and PUBLIC_BASE_URL are
-set, and the pages people agree to (PRIVACY_URL, TERMS_URL, TERMS_VERSION). A
+set, and the pages people agree to (PRIVACY_URL, TERMS_URL, TERMS_VERSION), and
+BRIDGE_TRUST_PROXY says whether there is a proxy. BRIDGE_SIGNUP=off closes it. A
 workspace is made only after the link in an email is confirmed.
 
 Deleted workspaces and withdrawn keys are also listed in a journal outside the
@@ -21,7 +22,7 @@ not bring them back.
 
 An address that keeps guessing is blocked for a while, and so is a key that keeps
 asking for what belongs to other workspaces, whose workspace is suspended in the
-end: see Guard. Nobody can bring that about for a workspace without one of its keys.
+end: see Guard. Its owner is told at each step and can still act, see STILL. Nobody can bring that about for a workspace without one of its keys.
 
 There is no approval gate. A workspace has a setting per catalogue tool,
 ask-first or go-ahead. It is advisory: agents can change it, the bridge does
@@ -41,12 +42,14 @@ On the server itself, with access to the database file:
   python3 server.py rotate-token <workspace id>        new owner key, the old one stops at once
   python3 server.py reset-limits <workspace id>        see reset_limits
   python3 server.py list-workspaces [email address]    all, or the one of that address
-  python3 server.py suspend-workspace <workspace id>   refuse all its keys, keep its data
+  python3 server.py suspend-workspace <workspace id> [legal-hold]
+                                                       refuse its keys, keep its data; see SUSPENDED
   python3 server.py unsuspend-workspace <workspace id> lifts the blocks of its keys as well
   python3 server.py list-blocks                        blocked addresses and keys, and their strikes
   python3 server.py unblock <id, address or workspace id>
   python3 server.py clear-blocks                       all of them, suspensions stay
-  python3 server.py delete-workspace <workspace id>    at once, as when its owner does it
+  python3 server.py delete-workspace <workspace id> confirm
+                                                       at once; without confirm it only says what it is
   python3 server.py apply-journal                      what every start does as well
   python3 server.py new-journal                        only if the journal is lost for good
 Over HTTP, with the admin token:
@@ -59,6 +62,7 @@ Over HTTP, with the owner key of the workspace:
   POST /owner/agents/revoke   {"name": "..."}          the key stops at once, the agent is removed
   GET  /owner/export                                   everything in the workspace, as a ZIP
   POST /owner/delete          {"name": "..."}          the exact name of the workspace
+  POST /owner/unsuspend       {}                       ends an automatic suspension, once in seven days
   POST /rotate-token          {}                       replaces the owner key itself
 """
 import base64, binascii, contextlib, datetime, hashlib, hmac, html, io, ipaddress, json, math, os, queue, re
@@ -132,7 +136,8 @@ CAP_SETTING = os.environ.get("BETA_WORKSPACE_CAP", "").strip() or "50"
 WORKSPACE_CAP = int(CAP_SETTING) if re.fullmatch(r"[0-9]{1,6}", CAP_SETTING) else -1
 # With "on" the client address is the last one in X-Forwarded-For. Only right
 # behind a proxy that sets it: without one, anybody can write that header.
-TRUST_PROXY = os.environ.get("BRIDGE_TRUST_PROXY", "").strip() or "off"
+PROXY_SETTING = os.environ.get("BRIDGE_TRUST_PROXY", "").strip()
+TRUST_PROXY = PROXY_SETTING or "off"
 # What people agree to when they sign up. Either these three, or the drafts in
 # legal/, which this server then shows itself, as drafts.
 PRIVACY_URL = os.environ.get("PRIVACY_URL", "").strip()
@@ -318,6 +323,7 @@ def config_error():
         return f"BRIDGE_ADMIN_TOKEN is too short: use at least {MIN_ADMIN_TOKEN} random characters"
     if not re.fullmatch(r"[\x21-\x7e]+", ADMIN_TOKEN):
         return "BRIDGE_ADMIN_TOKEN may only contain printable ASCII without spaces"
+    if len(set(ADMIN_TOKEN)) < 8: return "BRIDGE_ADMIN_TOKEN repeats a few characters: make one with secrets.token_urlsafe(32)"
     if ADMIN_TOKEN.startswith("brg_"):
         return "BRIDGE_ADMIN_TOKEN looks like a workspace key: use a separate one"
     if RATE_LIMIT < 1: return "BRIDGE_RATE_LIMIT must be a whole number from 1 to 999999"
@@ -334,6 +340,8 @@ def config_error():
         return "BRIDGE_BLOCK_STEPS must be three whole numbers of minutes from 1 to 1440, none smaller than the one before, as in 15,60,1440"
     if BLOCK_ALLOW is None: return "BRIDGE_BLOCK_ALLOW must be a list of addresses or networks, with commas between them"
     if SIGNUP_SWITCH not in ("on", "off"): return "BRIDGE_SIGNUP must be on or off"
+    if signup_on() and not PROXY_SETTING:
+        return "BRIDGE_TRUST_PROXY must be set when sign-up is on: on behind the proxy of deploy/, off only if there is no proxy"
     if SERVE_DRAFTS not in ("on", "off"): return "BRIDGE_SERVE_DRAFT_TERMS must be on or off"
     if SERVE_DRAFTS == "on":
         if PRIVACY_URL or TERMS_URL or TERMS_VERSION: return "BRIDGE_SERVE_DRAFT_TERMS is on: PRIVACY_URL, TERMS_URL and TERMS_VERSION must be empty"
@@ -735,6 +743,7 @@ def init_db(new_journal=False):
     """Create the database, readable by this user only, and tie it to its
     journal. Returns why it cannot be used, or None. Call once per process,
     before any other connection."""
+    salvage = new_journal  # the operator said so, and not only because the database is new
     try:
         # SQLite gives its -wal and -shm files the mode of the database file.
         fd = os.open(DB_PATH, os.O_RDWR | os.O_CREAT, 0o600)
@@ -749,7 +758,7 @@ def init_db(new_journal=False):
                 for statement in SCHEMA.split(";"): conn.execute(statement)
                 conn.execute(f"PRAGMA user_version={DB_VERSION}")
                 version, new_journal = DB_VERSION, True  # nothing in it yet that could come back
-            if version == DB_VERSION: open_journal(conn, new_journal)
+            if version == DB_VERSION: open_journal(conn, new_journal, salvage)
             conn.execute("COMMIT")
         finally: conn.close()
     except JournalError as e: return str(e)
@@ -765,17 +774,41 @@ def init_db(new_journal=False):
 # withdrawn after it was made. So each of these is also a line in a file of its
 # own: a time, a random workspace id, and the SHA-256 of random keys, as in the
 # database. No names, no addresses, no content. Lines are only ever added, except
-# that those older than JOURNAL_DAYS are taken out.
+# that those older than JOURNAL_DAYS are taken out. Each has a checksum that covers
+# the line before it too, so a line that is damaged, changed or missing in the
+# middle is noticed. Not one that is missing at the end, so the start says which
+# line is the last; and no protection from somebody who can write as this user.
+OPS = {"journal", "delete", "revoke", "replace", "suspend", "unsuspend", "void"}
+def checksum(line, before):
+    return hashlib.sha256(f"{before} {dumps({k: v for k, v in line.items() if k != 'sum'})}".encode()).hexdigest()[:16]
+def seal(line, before): return {**line, "sum": checksum(line, before)}
+
+def check_line(raw, before, n):
+    try:
+        line = json.loads(raw)
+        if all(isinstance(line[k], str) for k in ("op", "id", "at", "sum")) and line["sum"] == checksum(line, before):
+            if line["op"] in OPS: return line
+            raise JournalError(f"line {n} of the journal of withdrawals at {JOURNAL} was written by a newer version of this server")
+    except (ValueError, KeyError, TypeError, RecursionError): pass
+    raise JournalError(f"line {n} of the journal of withdrawals at {JOURNAL} is damaged, or one before it is missing; put the journal back "
+                       "from its newest copy. Only if there is none, run: server.py new-journal")
+
 def append_journal(**line):
-    """On the disk when this returns. Never creates the file: one that is
-    missing has to be noticed."""
-    data = dumps(line).encode("ascii") + b"\n"
+    """On the disk when this returns, or as it was before. Never creates the
+    file: one that is missing has to be noticed."""
     fd = os.open(JOURNAL, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
     try:
         size = os.fstat(fd).st_size
-        # After a line that was cut off, for want of space say, start a new one.
-        if size and os.pread(fd, 1, size - 1) != b"\n": data = b"\n" + data
-        if os.write(fd, data) != len(data): raise OSError("journal not written")
+        last = os.pread(fd, 8192, max(0, size - 8192)).split(b"\n")
+        try: before = json.loads(last[-2])["sum"] if last[-1] == b"" else None
+        except (ValueError, KeyError, TypeError, IndexError): before = None
+        if not isinstance(before, str):
+            log("ALERT: the last line of the journal of withdrawals is damaged, so nothing can be withdrawn or deleted")
+            raise JournalError("the end of the journal of withdrawals is damaged")
+        data = dumps(seal(line, before)).encode("ascii") + b"\n"
+        try:
+            if os.write(fd, data) != len(data): raise OSError("journal not written")
+        except OSError: os.ftruncate(fd, size); raise  # half a line for want of space
         os.fsync(fd)
     finally: os.close(fd)
 
@@ -795,26 +828,41 @@ def write_journal(head, lines):
     folder, new = os.path.dirname(os.path.abspath(JOURNAL)), JOURNAL + ".new"
     fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as f:
-        for line in (head, *lines): f.write(dumps(line).encode("ascii") + b"\n")
+        before = ""
+        for line in (head, *lines):
+            line = seal(line, before); before = line["sum"]
+            f.write(dumps(line).encode("ascii") + b"\n")
         f.flush(); os.fsync(fd)
     os.replace(new, JOURNAL)
     fd = os.open(folder, os.O_RDONLY)
     try: os.fsync(fd)
     finally: os.close(fd)
 
-def read_journal():
-    """(first line, the others that count), or None if there is no file."""
-    try: f = open(JOURNAL, "rb")
+def read_journal(salvage=False):
+    """(first line, the others that count), or None if there is no file. A
+    damaged line is an error: what it withdrew would work again after a restore.
+    Only the end of a file that stops in the middle of a line is put aside: the
+    process died while it wrote that, so what it says was never carried out.
+    salvage: put a damaged journal aside and go on with what is before the damage.
+    Within a write transaction of the caller, so that nobody adds a line meanwhile."""
+    try:
+        with open(JOURNAL, "rb") as f: whole = f.read()
     except FileNotFoundError: return None
-    lines, bad = [], 0
-    with f:
-        for raw in f:
-            try:
-                line = json.loads(raw)
-                if not all(isinstance(line[k], str) for k in ("op", "id", "at")): raise ValueError
-                lines.append(line)
-            except (ValueError, KeyError, TypeError, RecursionError): bad += bool(raw.strip())
-    if bad: log("ALERT:", bad, "lines of the journal cannot be read and are left out")
+    *rows, end = whole.split(b"\n")
+    lines = []
+    try:
+        for n, raw in enumerate(rows, 1): lines.append(check_line(raw, lines[-1]["sum"] if lines else "", n))
+    except JournalError as e:
+        if not (salvage and lines): raise
+        os.replace(JOURNAL, f"{JOURNAL}.damaged-{nid()}")
+        write_journal(lines[0], lines[1:])
+        log(f"ALERT: {e}. The file was put aside, and the journal goes on with the {len(lines)} lines before that")
+        end = b""
+    if end and lines:
+        fd = os.open(JOURNAL + ".damaged", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f: f.write(end + b"\n")
+        os.truncate(JOURNAL, len(whole) - len(end))
+        log(f"ALERT: the journal of withdrawals ended in the middle of a line. That was moved to {JOURNAL}.damaged; what it says was not carried out")
     if not lines or lines[0]["op"] != "journal" or not isinstance(lines[0].get("since"), str):
         raise JournalError(f"the file at {JOURNAL} is not a journal of withdrawals, or its beginning is damaged; put it back from its backup")
     void = {line.get("of") for line in lines if line["op"] == "void"}
@@ -825,11 +873,11 @@ def meta(conn, name, value=None):
     row = conn.execute("SELECT value FROM meta WHERE name=?", (name,)).fetchone()
     return row["value"] if row else ""
 
-def open_journal(conn, new=False):
+def open_journal(conn, new=False, salvage=False):
     """Refuse a database without the journal it belongs to: what was deleted or
     withdrawn since would work again, and nobody would be told. new: take the
     journal that is there, or begin one."""
-    found = read_journal()
+    found = read_journal(salvage)
     if not found and new:
         found = {"id": nid(), "at": now(), "op": "journal", "since": now()}, []
         write_journal(*found)
@@ -1074,6 +1122,13 @@ def remove_workspace(ws, key=None, name=None):
         empty_wal(conn)
     finally: conn.close()
     return {"deleted": True, "files": "removed" if gone else "some could not be removed yet; the server tries again when it starts"}
+
+def delete_command(ws, sure=""):
+    """For the operator, who first sees what an id stands for."""
+    if sure == "confirm": return remove_workspace(ws)
+    about = [x for x in list_workspaces() if x["workspace_id"] == ws]
+    if not about: raise ToolError("workspace not found")
+    raise ToolError(f"nothing was deleted yet. This deletes for good: {dumps(about[0])}\nTo do it, write the word confirm after the id")
 
 def suspend_workspace(ws, hold="", why=None):
     """Refuse the keys of a workspace, except for what STILL leaves its owner,
@@ -1840,7 +1895,12 @@ def check_email(email):
 # Everybody can have an address there, so many people share the domain.
 LARGE_PROVIDERS = frozenset("""gmail.com outlook.com hotmail.com hotmail.co.uk live.com live.co.uk msn.com yahoo.com
     yahoo.co.uk ymail.com icloud.com me.com mac.com aol.com proton.me protonmail.com gmx.com gmx.net gmx.de web.de
-    btinternet.com sky.com virginmedia.com talktalk.net""".split())
+    btinternet.com sky.com virginmedia.com talktalk.net ntlworld.com blueyonder.co.uk tiscali.co.uk plus.net pm.me tuta.com
+    tutanota.com fastmail.com fastmail.fm hey.com zoho.com mail.com yandex.com yandex.ru mail.ru rocketmail.com yahoo.fr
+    yahoo.de yahoo.it yahoo.es yahoo.ca yahoo.ie yahoo.in yahoo.co.in yahoo.co.jp yahoo.com.au yahoo.com.br outlook.fr
+    outlook.de outlook.es outlook.it hotmail.fr hotmail.de hotmail.es hotmail.it live.fr live.nl live.com.au orange.fr
+    free.fr laposte.net wanadoo.fr sfr.fr libero.it virgilio.it t-online.de freenet.de bluewin.ch qq.com 163.com 126.com
+    naver.com comcast.net att.net verizon.net cox.net sbcglobal.net bellsouth.net shaw.ca rogers.com bigpond.com""".split())
 SECOND_LEVEL = frozenset("ac co com edu gen gob gov ltd me net nhs nom or org plc sch".split())  # as in co.uk
 
 def mailbox_of(email):
@@ -1850,6 +1910,7 @@ def mailbox_of(email):
     that a mail provider may offer are not known here."""
     local, _, domain = email.lower().rpartition("@")
     local = local.partition("+")[0]
+    if domain.partition(".")[0] in ("yahoo", "ymail", "rocketmail"): local = local.partition("-")[0]  # begins a tag there
     if domain in ("gmail.com", "googlemail.com"): local, domain = local.replace(".", ""), "gmail.com"
     return f"{local}@{domain}"
 
@@ -2059,6 +2120,7 @@ def serve_mail(jobs):
             if time.monotonic() - kept >= PRUNE_SECONDS: kept = time.monotonic(); housekeeping(); send_kept()
             # Nothing to do in a database that was not replaced, except to take out old lines.
             if time.monotonic() - applied >= DAY: applied = time.monotonic(); apply_journal()
+        except JournalError as e: log("ALERT:", e)
         except Exception as e: log_exception(e)
 
 def open_signup(conn, hashed):
@@ -2790,8 +2852,14 @@ class H(BaseHTTPRequestHandler):
     def _strange(self, what, code, message):
         """Refuse somebody without a valid key, and count it."""
         if self.left: return self._blocked()
-        GUARD.stranger(self.net, what)
+        if what == GUESS or not self._from_a_page(): GUARD.stranger(self.net, what)
         self._refuse(code, message)
+
+    def _from_a_page(self):
+        """What a web page can make the browser of a visitor send, without the
+        visitor knowing, does not count against the address of the visitor."""
+        headers = getattr(self, "headers", None)  # as in _forwarded
+        return getattr(self, "command", "") == "OPTIONS" or bool(headers) and headers.get("Sec-Fetch-Site") == "cross-site"
 
     def _wrong_key(self, code=401, message="unauthorised"):
         # Without any key it is no guess: clients ask like that to find out what is needed.
@@ -2810,7 +2878,7 @@ class H(BaseHTTPRequestHandler):
 
     def _length(self):
         """Declared body size, or None if there is no usable Content-Length."""
-        declared = self.headers.get("Content-Length") or ""
+        declared = ",".join(self.headers.get_all("Content-Length") or [])  # two of them do not match below
         if self.headers.get("Transfer-Encoding"): return None
         return int(declared) if re.fullmatch(r"[0-9]{1,15}", declared) else None
 
@@ -3133,7 +3201,7 @@ class H(BaseHTTPRequestHandler):
         self.net = self.source()
         self.left = GUARD.left(self.net)
         if self.left: return self._send(429, {"error": "blocked for a while"}, {"Retry-After": str(self.left)})
-        GUARD.stranger(self.net, BAD)
+        if not self._from_a_page(): GUARD.stranger(self.net, BAD)
         self._send(code, {"error": "request not supported"})
 
 
@@ -3194,7 +3262,7 @@ COMMANDS = {  # what it does, what it needs, fewest and most arguments
     "reset-limits": (reset_limits, "<workspace id>", 1, 1), "list-workspaces": (list_workspaces, "[email address]", 0, 1),
     "suspend-workspace": (suspend_workspace, "<workspace id> [legal-hold]", 1, 2), "unsuspend-workspace": (unsuspend_workspace, "<workspace id>", 1, 1),
     "list-blocks": (list_blocks, "", 0, 0), "unblock": (unblock, "<id, address or workspace id>", 1, 1), "clear-blocks": (clear_blocks, "", 0, 0),
-    "delete-workspace": (remove_workspace, "<workspace id>", 1, 1), "apply-journal": (apply_journal, "", 0, 0),
+    "delete-workspace": (delete_command, "<workspace id> confirm", 1, 2), "apply-journal": (apply_journal, "", 0, 0),
     "new-journal": (new_journal, "", 0, 0)}
 
 def main(argv):
@@ -3213,6 +3281,9 @@ def main(argv):
     host = os.environ.get("BRIDGE_HOST", "").strip() or "127.0.0.1"
     server = Server((host, port))
     apply_journal()  # before anything is served
+    head, lines = read_journal()
+    last = (lines or [head])[-1]
+    log(f"journal of withdrawals: {len(lines)} entries that count, the last one from {last['at']} ({last['op']})")
     sweep_files()
     sweep_signups()
     print(f"{SERVICE} v{VERSION} on {host}:{port}", flush=True)

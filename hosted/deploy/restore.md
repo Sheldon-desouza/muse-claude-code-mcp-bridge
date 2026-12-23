@@ -38,6 +38,8 @@ The server, and every command, refuses to run when:
 | ... belongs to another database | wrong journal for this database | put back the right one |
 | this database was last used before ... | the backup is older than the journal reaches back | use a newer backup |
 | ... is not a journal of withdrawals, or its beginning is damaged | damaged file | put back the newest copy |
+| line N of the journal ... is damaged, or one before it is missing | damaged or changed file | put back the newest copy. Only if there is none, `new-journal`: it puts the file aside and goes on with the lines before the damage |
+| line N ... was written by a newer version | older code than before | go back to the newer code |
 
 ## The command used below
 
@@ -92,7 +94,10 @@ sudo journalctl -u bridge.service -n 20 --no-pager
 ```
 
 Step 6 prints what was applied, such as deleted workspaces or withdrawn keys, and
-logs a line "journal of withdrawals applied". An empty list means that nothing
+logs a line "journal of withdrawals applied". Each start also logs how many entries
+the journal has and the time of the last one. **Compare that with the last deletion
+or withdrawal you know of:** a line that is missing in the middle is noticed, a
+line that is missing at the end is not. An empty list means that nothing
 had been withdrawn since the backup. The server applies the journal at every
 start too, so step 6 is a chance to look first. If it prints `folders_left` above
 0, some files of deleted workspaces could not be removed; find out why.
@@ -107,7 +112,16 @@ place them next to a restored database. Once the restore is confirmed, delete
 - Workspaces and agent keys made since the backup are not there. Tell those users.
 - A key that was replaced since the backup stays replaced, and its successor
   works, unless its workspace or agent was itself made after the backup.
-- Keys that were revoked stay revoked, and suspended workspaces stay suspended.
+- Keys that were revoked stay revoked, and suspended workspaces stay suspended, in
+  the same way: automatically, by you, or with a legal hold. The owner of an
+  automatically suspended one still has to withdraw the same keys to lift it.
+- **Blocks are not kept.** Blocked addresses, blocked keys and the number of blocks
+  go back to what they were at the time of the backup, because they are not in the
+  journal. Somebody who was blocked since can try again and begins at an earlier
+  step. Look at `bridgectl list-blocks`, and suspend a workspace yourself if one of
+  its keys was being misused.
+- The downloads of the day and all counts per minute, hour and address start again,
+  as after any restart. Messages to owners that waited for the mail service are lost.
 
 ## If the journal is lost too
 
@@ -132,7 +146,9 @@ Only if there is no copy at all:
 bridgectl new-journal
 ```
 
-This begins an empty journal and accepts the database as it is. Everything
+This begins an empty journal and accepts the database as it is. If the file is
+there but damaged, it is put aside as `withdrawn.jsonl.damaged-...`, and the lines
+before the damage are kept. Everything
 deleted or withdrawn since the backup is back, and no list of it exists. Tell all
 users, ask them to delete and revoke again, and use `rotate-token` for any owner
 key known to have leaked. Take a backup straight afterwards. Never use

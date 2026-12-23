@@ -181,7 +181,8 @@ For a trial, `BRIDGE_SERVE_DRAFT_TERMS=on` takes the place of the last three and
 shows the drafts at `/privacy` and `/terms`; do not open sign-up to the public
 like that. The server's log says at the start what is missing. Behind the proxy
 set `BRIDGE_TRUST_PROXY=on`, or everyone counts as one address for sign-up and no
-address is ever blocked.
+address is ever blocked. With sign-up on, the server does not start until this
+setting has a value.
 
 **How many messages there can be in a day**, for choosing the plan of the mail
 service. Security messages have a number of their own for each workspace, which no
@@ -501,7 +502,7 @@ bridgectl() {
 | `bridgectl list-blocks` | Blocked addresses (as ids, not addresses) and keys, and what was counted for each |
 | `bridgectl unblock ID` | Lifts one block: an `address-...` id from the list, a client address, or a workspace id |
 | `bridgectl clear-blocks` | Lifts all blocks; suspended workspaces stay suspended |
-| `bridgectl delete-workspace ID` | Removes the workspace and everything in it; cannot be undone |
+| `bridgectl delete-workspace ID confirm` | Removes the workspace and everything in it; cannot be undone. Without `confirm` it only says which one it is |
 | `bridgectl rotate-token ID` | New owner key; the old one stops; agent keys stay |
 | `bridgectl reset-limits ID` | Counts policy changes and declarations from zero |
 | `bridgectl apply-journal` | Applies the journal, as every start does |
