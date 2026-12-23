@@ -1,12 +1,16 @@
-# Alternative reverse proxy. nginx.conf is the recommended one.
+# NOT SUITABLE FOR A PUBLIC SERVER WITH OPEN SIGN-UP. Use nginx.conf for that.
+# This file is for a trial among people you know, with sign-up off.
 #
-# STOCK CADDY HAS NO RATE LIMITER AND NO CONNECTION LIMIT PER CLIENT ADDRESS.
-# This file alone does not meet the server's requirement for one. If you use it,
-# you must also add the firewall connection limit in README-DEPLOY.md, and you
-# still have no limit on requests per address or per token.
+# Why: stock Caddy has no rate limiter and no limit on connections per client
+# address. Nobody without a key is held back before the server itself: a few
+# addresses can take all of its 64 connections, and wrong keys are only slowed
+# down once the server has blocked the address. The server needs a proxy that
+# limits these, and this file does not meet that. The firewall rule in
+# README-DEPLOY.md limits connections per address, not requests.
 #
-# It also has no stricter limit on the sign-up pages, and no limit of one export
-# at a time per key; only the server's own apply.
+# There is also no stricter limit on the sign-up pages and no limit of one export
+# at a time per key; only the server's own apply. Caddy listens on IPv6 as well
+# if the machine has it: publish no AAAA record.
 #
 # Needs Caddy 2.8 or newer. Not yet run: use "caddy validate" on the server.
 # Replace bridge.example.com. Certificates are obtained and renewed by Caddy.
@@ -74,12 +78,12 @@ bridge.example.com {
 		}
 	}
 
+	# No request buffer: Caddy would fill it before the server has checked the key.
 	# The server refuses a request without Content-Length (411), chunked ones
-	# included. Try a chunked request on the server before relying on the buffer.
+	# included.
 	reverse_proxy 127.0.0.1:8765 {
-		# Buffers are held in memory: large for a 1 GB machine under load.
-		request_buffers 13MB
-		response_buffers 9MB
+		# Held in memory, for each answer under way.
+		response_buffers 5MB
 		header_up X-Forwarded-For {remote_host}
 		header_up -X-Real-IP
 		header_up -Forwarded

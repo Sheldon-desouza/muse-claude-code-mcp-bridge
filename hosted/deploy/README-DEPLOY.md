@@ -2,7 +2,8 @@
 
 For Ubuntu or Debian with 1 vCPU and 1 to 2 GB of memory, at any provider, with
 Python 3.10 or newer. Replace `bridge.example.com` with your own name, and point
-its DNS records at the server first. These files have not yet been run on a real
+its **A record (IPv4)** at the server first. **Publish no AAAA record**, see
+[Which proxy](#which-proxy). These files have not yet been run on a real
 server, and neither proxy configuration has been run at all. Settings, paths and
 limits were checked against `server.py`.
 
@@ -14,7 +15,7 @@ limits were checked against `server.py`.
 | `bridge-backup.service`, `.timer` | `/etc/systemd/system/` |
 | `bridge-health.service`, `.timer` | `/etc/systemd/system/` |
 | `nginx.conf` (recommended) | `/etc/nginx/sites-available/bridge` |
-| `Caddyfile` (alternative) | `/etc/caddy/Caddyfile` |
+| `Caddyfile` (not for open sign-up) | `/etc/caddy/Caddyfile` |
 | `env.example` | `/etc/bridge/env` and `/etc/bridge/ops.env` |
 | `backup.sh`, `healthcheck.sh` | stay in the code folder |
 | [`restore.md`](restore.md) | read it before you need it |
@@ -23,12 +24,31 @@ limits were checked against `server.py`.
 
 **Use nginx.** The server must have a proxy that limits connections and requests
 per client address (see H-04 in `README-HOSTED.md`). nginx does this out of the
-box, also per token, and takes in whole requests before the server sees them.
-**Stock Caddy has
-no rate limiter** and no connection limit per address; it would need a third
-party module built in, or a firewall rule that only limits connections. It also
-buffers in memory, which is tight on a small machine. Caddy's advantage is that
-certificates need no extra tool.
+box, and also per token.
+
+**The `Caddyfile` is not suitable for a public server with open sign-up.** Stock
+Caddy has no rate limiter and no limit on connections per address. A few addresses
+without any key can take all 64 connections of the server, and requests are only
+held back once the server itself has blocked an address. The firewall rule in step
+3 limits connections, not requests. Use that file for a trial among people you
+know, with sign-up off.
+
+**IPv4 only.** `nginx.conf` has no IPv6 listener. Its limits count single
+addresses, and one IPv6 customer has more of them than can be counted, so on IPv6
+they would hold nobody back. The usual way round it, a map from the address to its
+/56 or /64 network, has not been tried on a real nginx, so it is not in the file.
+People whose connection is IPv6 only cannot reach the server unless their provider
+translates, which mobile networks usually do.
+
+**No request body goes to the disk.** `/mcp`, the only route for large requests,
+is refused without an `Authorization` header before its body is read. With one,
+right or wrong, nginx passes the body on as it comes, and the server checks the key
+before it reads any of it. Bodies on all other routes are limited to 10,000 bytes,
+less than the memory buffer. A body without a length is refused. What this costs:
+a slow upload with a valid key holds a connection of the server and its part of the
+memory budget for up to 60 seconds, and a wrong key with a large body can show as a
+502 instead of a 401. nginx only has to hold all of this if it works as documented:
+check it after the start, with the test in step 7.
 
 ## 1. SSH keys only
 
@@ -78,7 +98,7 @@ sudo ufw enable
 sudo ufw status verbose
 ```
 
-**Only if you use Caddy**, also limit connections per address. In
+**Only if you use Caddy** (a trial with sign-up off), also limit connections per address. In
 `/etc/ufw/before.rules`, above the `COMMIT` of the `*filter` section:
 
 ```
@@ -196,6 +216,21 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo certbot renew --dry-run
 ```
 
+Then check, from another machine, what the files here promise but nobody has run:
+
+```bash
+dig +short AAAA bridge.example.com                      # nothing
+curl -4 -s -o /dev/null -w '%{http_code}\n' https://bridge.example.com/health       # 200
+curl -4 -s -o /dev/null -w '%{http_code}\n' https://bridge.example.com/admin/x      # 403
+head -c 11000000 /dev/zero | curl -4 -s -o /dev/null -w '%{http_code}\n' \
+  --data-binary @- https://bridge.example.com/mcp       # 401, no key
+head -c 11000000 /dev/zero | curl -4 -s -o /dev/null -w '%{http_code}\n' --limit-rate 1M \
+  -H 'Authorization: Bearer brg_agent_wrong' --data-binary @- https://bridge.example.com/mcp   # 401 or 502
+```
+
+During the last one, on the server, `sudo du -sh /var/lib/nginx/body` must stay
+near nothing. If it grows, do not open the server.
+
 For Caddy instead: install Caddy 2.8 or newer from its own package repository,
 copy `Caddyfile`, then `sudo caddy validate --config /etc/caddy/Caddyfile` and
 `sudo systemctl reload caddy`. Do not install both.
@@ -206,7 +241,8 @@ The limits to know:
 |---|---|---|
 | Request body | 12,000,000 bytes (sign-up form 4,096) | server and proxy |
 | Attachment | 8 MB decoded | server |
-| Connections served at once | 64 | server |
+| Connections served at once | 64; through the proxy 56 | server; nginx |
+| Large request bodies, answers, downloads and exports in memory | 48 MB together, of these 24 MB for bodies and 9 MB for the answers of one workspace | server |
 | Requests at once per workspace | 8 of its agents, 4 of its owner | server; nginx 8 per token |
 | Requests per minute per workspace | 120 for agents (`BRIDGE_RATE_LIMIT`), 30 for the owner | server |
 | Downloads per workspace | 1 GB a day, answers and files, exports not counted | server |
@@ -217,7 +253,7 @@ The limits to know:
 | Sign-up requests | 5 an hour and 10 a day per IPv4 address or IPv6 /56, 20 a day per IPv4 /24 or IPv6 /48, 60 an hour in all | server |
 | Sign-up messages a day | 5 per mailbox (2 asked for from one network), 10 per mail domain except large providers, 80 in all | server |
 | New workspaces | 1 per mailbox, 3 per mail domain except large providers, 3 a day per network, 10 a day in all, 50 in all | server |
-| Export | 10 a day per workspace, 1 at a time per workspace, 8 at once in all, 10 minutes each | server; nginx 1 per token |
+| Export | 10 a day per workspace, 1 at a time per workspace, 3 at once in all, 10 minutes each | server; nginx 1 per token |
 
 People behind one shared address share its limit. Raise the numbers if real use
 needs it. `/admin/` is refused by the proxy: use it from the server itself.
@@ -281,7 +317,8 @@ sudo systemctl start bridge-health.service ; echo $?
 sudo journalctl -u bridge-health.service -n 5 --no-pager
 ```
 
-Every five minutes it checks the service, the health route, disk space, database
+Every five minutes it checks the service, whether systemd had to start it again in
+the last 11 minutes (after a crash, or when it was stopped for memory), the health route, disk space, database
 size, that the journal of withdrawals is there and backup age. A failure is one
 line in the system log and a failed unit.
 Nobody is told unless you set `HEALTH_ALERT_COMMAND` to a program of your own.
@@ -312,28 +349,49 @@ says this, and has to be changed with it.
 
 ## Memory
 
-`bridge.service` sets `MemoryMax=700M`. Added up, this is an **estimate**:
+`bridge.service` sets `MemoryHigh=500M`, above which Linux slows the service down
+and takes memory back, and `MemoryMax=700M`, at which it stops it. The server holds
+request bodies, waiting answers, downloads and exports within one budget of 48 MB
+and answers 503 when it is used up. An attachment is taken out of a request before
+the rest is decoded. Added up, this is an **estimate** of the worst case:
 
 | Part | MB |
 |---|---|
 | Idle | 33 |
-| Large request bodies being received | 48 |
-| Small request bodies | 4 |
-| One large tool call being worked on | 110 |
-| Three other tool calls | 90 |
-| Large answers waiting for clients | 40 |
-| Small answers waiting for clients | 64 |
-| SQLite caches | 128 |
+| The budget: large bodies, answers over 64 KB, downloads, exports | 48 |
+| Small request bodies and small answers, 64 connections | 8 |
+| One large tool call being worked on | 45 |
+| Two other tool calls | 50 |
+| SQLite caches, 1 MB for each connection | 64 |
+| Threads | 10 |
 | Counts for blocking, at most 10,000 addresses | 5 |
-| **Total** | **522** |
+| **Total** | **263** |
 
-**Measured on macOS, not on Linux, and never under `MemoryMax`:** 33 MB idle;
-peak resident size 665 MB with 8 workspaces sending 12 MB bodies, and 804 MB with
-40 slow readers of large answers as well; peak of Python's own allocations 132
-MB. The resident figures on macOS include freed memory that the C library keeps,
-which the three `MALLOC_` settings in the unit are meant to give back on Linux.
-The higher figure is above the limit, so load the real server and watch it before
-relying on this. If the process is stopped for memory, systemd restarts it.
+**Measured on macOS, not on Linux, and never under `MemoryMax`.** Twelve
+workspaces, 2 calls a second for each key, 55 seconds: eight sending 12 MB bodies,
+four reading full inboxes and exporting. Peak resident size:
+
+| Load | Before this budget | Now |
+|---|---|---|
+| Bodies with text that needs four bytes a character | 943 MB | 179 MB |
+| Bodies with plain attachments, which are accepted | 207 MB | 183 MB |
+
+The price: under this load about half as many large uploads get through as before,
+and the others get a 503 and have to be sent again.
+
+The figures on macOS include freed memory that the C library keeps, which the three
+`MALLOC_` settings in the unit are meant to give back on Linux. **How Linux behaves
+is not known:** before opening sign-up, put this load on the real server and watch
+`systemctl show -p MemoryPeak bridge.service` (systemd 250 or newer) or
+`systemd-cgtop`.
+
+**When the service is stopped for memory, or crashes,** systemd starts it again
+after 5 seconds, then after longer pauses, up to 5 minutes (systemd 254 or newer;
+older ones, on Debian 12 for example, always wait 5 seconds). It never gives up:
+`StartLimitIntervalSec=0` switches off the rule that would leave a service off after
+some failures in a row. So an attack or a wrong setting cannot switch it off for
+good, and a server that cannot start keeps trying. The health check reports both.
+Set `HEALTH_ALERT_COMMAND`, or nobody is told.
 
 ## Disk budget
 
@@ -411,9 +469,10 @@ bridgectl() {
 | Command | What it does |
 |---|---|
 | `bridgectl create-workspace "name"` | New workspace; the owner key is shown once |
-| `bridgectl list-workspaces [email]` | Id, dates, size, suspension and mail domain of each; no names or content |
-| `bridgectl suspend-workspace ID` | Refuses every key, the owner's too; data is kept |
-| `bridgectl unsuspend-workspace ID` | Lifts it, with the blocks of its keys and what was counted |
+| `bridgectl list-workspaces [email]` | Id, dates, size, suspension and its kind, and mail domain of each; no names or content |
+| `bridgectl suspend-workspace ID` | Refuses every key; data is kept. The owner can still export and delete |
+| `bridgectl suspend-workspace ID legal-hold` | The same, and the owner can neither export nor delete. Give it again without the last word to end the hold only |
+| `bridgectl unsuspend-workspace ID` | Lifts a suspension of any kind, with the blocks of its keys and what was counted |
 | `bridgectl list-blocks` | Blocked addresses (as ids, not addresses) and keys, and what was counted for each |
 | `bridgectl unblock ID` | Lifts one block: an `address-...` id from the list, a client address, or a workspace id |
 | `bridgectl clear-blocks` | Lifts all blocks; suspended workspaces stay suspended |
@@ -430,12 +489,16 @@ After an automatic suspension, look at `bridgectl list-blocks` before you lift i
 It has the counts: "ids of other workspaces", "names of other senders" and "ids or
 names that match nothing". They are signs, not proof: an agent that is set up
 wrongly, or that was moved from one workspace to another, can cause them, and so
-can somebody with a stolen key. Ask the owner, lift the suspension, and have the
-owner replace the agent keys at once.
+can somebody with a stolen key. The owner has had an email about each block and
+about the suspension, and can lift it without you, once in 7 days, after replacing
+or revoking the keys that led to it. After a second one within 7 days it is up to
+you: ask the owner, and have the keys replaced before you lift it (that works while
+the workspace is suspended).
 
-They work while the server runs, and send no email: tell the owner yourself. A
-suspended owner can neither export nor delete. To let them export, lift the
-suspension for that; to delete for them, use `delete-workspace`.
+The commands work while the server runs, and send no email: tell the owner yourself.
+**A suspension of your own leaves the owner two things: export and deletion.** People
+have a right to get and to erase their data, so use `legal-hold` only when the law
+requires that something is kept, and take advice first.
 
 Before acting on a request by email, make sure it comes from the address of the
 workspace (answer to that address, not to one given in the message), and find the

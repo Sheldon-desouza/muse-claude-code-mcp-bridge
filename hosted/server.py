@@ -84,7 +84,7 @@ ADMIN_FAILURES = 10            # wrong admin tokens per minute that get more tha
 MAX_ROTATIONS = 10             # of the owner key per day, by the owner
 MAX_KEY_CHANGES = 100          # agent keys made or replaced per day; revoking one is never refused
 MAX_EXPORTS_PER_DAY = 10       # per workspace
-DB_VERSION = 5                 # user_version of a database made by this code
+DB_VERSION = 6                 # user_version of a database made by this code
 
 def number(name, default):
     """A whole number from the environment, or -1 if it is something else."""
@@ -106,11 +106,12 @@ BLOCK_PROBES = number("BRIDGE_BLOCK_PROBES", 10)               # with one key: i
 BLOCK_MISSES = number("BRIDGE_BLOCK_MISSES", 200)              # with one key: ids that match nothing, calls after a 429
 WORKSPACE_PROBES = 3           # times BLOCK_PROBES, with all keys of a workspace together
 # Minutes of the first, the second and every further block of an address. A key
-# gets the first two; after that its workspace is suspended, or, if it only
-# missed, it gets the second again.
+# gets the first two, one after the other; after that its workspace is suspended,
+# or, if it only missed, it gets the second again.
 STEPS_SETTING = os.environ.get("BRIDGE_BLOCK_STEPS", "").strip() or "15,60,1440"
 BLOCK_STEPS = tuple(map(int, STEPS_SETTING.split(","))) if re.fullmatch(r"[0-9]{1,4}(,[0-9]{1,4}){2}", STEPS_SETTING) else ()
 BLOCK_QUIET_DAYS = number("BRIDGE_BLOCK_QUIET_DAYS", 7)        # after the last block, then it is forgotten
+LIFT_DAYS = 7                  # after the owner lifted an automatic suspension only the operator can lift the next one
 def networks_in(given):
     try: return [ipaddress.ip_network(x, strict=False) for x in re.split(r"[,\s]+", given) if x]
     except ValueError: return None
@@ -190,13 +191,19 @@ BODY_SECONDS = 60
 SEND_SECONDS = 60
 MAX_WORKSPACE_REQUESTS = 8     # received, waiting or answered at the same time for one workspace
 MAX_WORKSPACE_INFLIGHT = MAX_BODY + 1_000_000
-MAX_INFLIGHT = 4 * MAX_BODY    # request bodies in memory, all workspaces together
-SMALL_BODY = 65_536            # does not count for that: MAX_CONNECTIONS bounds these
+# One budget for what the whole server holds in memory for its clients: large
+# request bodies, answers and downloads that they have not taken yet, exports.
+MAX_HELD = 4 * MAX_BODY
+MAX_INFLIGHT = 2 * MAX_BODY    # the part of it that request bodies can take
+MAX_WORKSPACE_ANSWERS = 9_000_000  # and the answers of one workspace
+SMALL_BODY = 65_536            # what is smaller does not count for these: MAX_CONNECTIONS bounds it
+MAX_REST = 600_000             # a request without its attachment: texts of full length, all escaped, see take_attachment
+PIECE = 262_144                # of a file or an export, on its way to a client
+EXPORT_HELD = 4_000_000        # what an export takes: a few rows, one piece, and the memory of its connection
+CACHE_KB = 1000                # for each connection to the database
 # Work on a request takes up to ten times its size in memory, so these are for
 # the whole server: see Limits.room and the memory table in deploy/README-DEPLOY.md.
-MAX_WORKING = 4                # tool calls worked on at the same time, of these one over SMALL_BODY
-BIG_ANSWER = 1_000_000
-MAX_ANSWERS = 40_000_000       # answers over BIG_ANSWER that clients have not taken yet
+MAX_WORKING = 3                # tool calls worked on at the same time, of these one over SMALL_BODY
 MAX_SENT = 1_000_000_000       # bytes per day and workspace, answers and files, without exports
 # Of these requests, one per workspace is worked on, the others wait for it.
 TURN_SECONDS = 30              # longest wait
@@ -205,7 +212,7 @@ CPU_SECONDS = 20               # processor time per minute and workspace
 # or a leaked agent key, cannot stop the owner from withdrawing a key.
 MAX_OWNER_REQUESTS = 4         # at the same time for one workspace
 OWNER_RATE = 30                # per minute
-MAX_EXPORTS = 8                # at the same time, all workspaces together, one for each
+MAX_EXPORTS = 3                # at the same time, all workspaces together, one for each
 EXPORT_SECONDS = 600
 EXPORT_ROWS = 20               # read at a time
 # Strangers on the sign-up pages share one small part of the server.
@@ -254,9 +261,22 @@ class Unauthorised(Exception):
     """The key was replaced or revoked, or its workspace deleted, meanwhile."""
     answer = 401, {"error": "unauthorised"}
 class Suspended(Unauthorised):
-    """The operator suspended the workspace. Its keys are right, and refused."""
-    answer = 403, {"error": "this workspace is suspended, by the operator of this server or automatically after repeated "
-                            "blocks; its data is kept, and no key works until the operator lifts it"}
+    """The workspace is suspended. Its keys are right, and refused, see STILL."""
+    def __init__(self, kind):
+        super().__init__(kind)
+        self.answer = 403, {"error": "this workspace is suspended" + SUSPENDED[kind]}
+SUSPENDED = {
+    "automatic": " automatically, after repeated blocks of its agent keys. Its data is kept, and no agent key works. With the owner key "
+                 "you can list, replace and revoke agent keys, export, delete, and lift the suspension with POST /owner/unsuspend",
+    "operator": " by the operator of this server. Its data is kept, and no key works until the operator lifts it, except that the owner "
+                "key can export and delete the workspace",
+    "hold": " by the operator of this server, who has put it on hold for legal reasons. Its data is kept, and no key works for "
+            "anything until the operator lifts it"}
+# What the owner key can do all the same, by kind of suspension. An agent key can
+# do nothing. A suspension by Guard is there to stop agents, so it leaves the
+# owner what is needed to end it.
+STILL = {"automatic": {"overview", "replace", "revoke", "rotate", "export", "delete", "unsuspend"},
+         "operator": {"export", "delete"}, "hold": set()}
 class Missing:
     """Marks a refusal because nothing of that id or name is in the workspace."""
 class NotFound(Missing, ToolError): pass
@@ -626,7 +646,8 @@ def check_url(url):
 SCHEMA = """
 CREATE TABLE workspaces(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT, mailbox TEXT UNIQUE, created TEXT NOT NULL,
-  agreed TEXT NOT NULL, terms TEXT NOT NULL, suspended TEXT NOT NULL);
+  agreed TEXT NOT NULL, terms TEXT NOT NULL, suspended TEXT NOT NULL,
+  suspended_by TEXT NOT NULL, lifted TEXT NOT NULL);
 CREATE TABLE signups(
   token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, mailbox TEXT NOT NULL, expires TEXT NOT NULL);
 CREATE INDEX signups_mailbox ON signups(mailbox);
@@ -634,13 +655,13 @@ CREATE TABLE made(at TEXT NOT NULL);
 CREATE TABLE meta(name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE keys(
   workspace_id TEXT NOT NULL, agent TEXT NOT NULL, hash TEXT NOT NULL UNIQUE,
-  created TEXT NOT NULL, blocked INTEGER NOT NULL, PRIMARY KEY(workspace_id, agent));
+  created TEXT NOT NULL, blocked INTEGER NOT NULL, probed INTEGER NOT NULL, PRIMARY KEY(workspace_id, agent));
 CREATE TABLE blocks(
   id TEXT PRIMARY KEY, strikes INTEGER NOT NULL, struck INTEGER NOT NULL, until INTEGER NOT NULL,
   evidence TEXT NOT NULL);
 CREATE TABLE strikes(
   workspace_id TEXT NOT NULL, agent TEXT NOT NULL, strikes INTEGER NOT NULL, struck INTEGER NOT NULL,
-  evidence TEXT NOT NULL, PRIMARY KEY(workspace_id, agent));
+  evidence TEXT NOT NULL, until INTEGER NOT NULL, PRIMARY KEY(workspace_id, agent));
 CREATE TABLE agents(
   workspace_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
   capabilities TEXT NOT NULL, registered TEXT NOT NULL, changed TEXT NOT NULL,
@@ -695,6 +716,7 @@ def connect():
     # Overwrite what is deleted, instead of leaving it in the file until the
     # space is used again.
     conn.execute("PRAGMA secure_delete=ON").fetchall()
+    conn.execute(f"PRAGMA cache_size=-{CACHE_KB}")
     conn.create_function("has", 2, lambda text, query: query in text.lower(), deterministic=True)
     return conn
 
@@ -816,7 +838,7 @@ def new_journal():
 def apply_journal():
     """Delete and withdraw again what the journal lists, for a database that was
     restored. Changes nothing in one that is up to date."""
-    conn, done = connect(), Counter()
+    conn, done, last, lifted = connect(), Counter(), {}, {}
     try:
         conn.execute("BEGIN IMMEDIATE")  # nobody can add a line meanwhile
         found = read_journal()
@@ -827,9 +849,12 @@ def apply_journal():
             if not w.exists(): continue
             if op == "delete": w.erase(); done["workspaces deleted"] += 1; continue
             if op in ("suspend", "unsuspend"):
-                want = line["at"] if op == "suspend" else ""
-                changed = conn.execute("UPDATE workspaces SET suspended=? WHERE id=? AND suspended!=?", (want, w.ws, want)).rowcount
-                done["suspensions"] += changed; continue
+                last[w.ws] = line
+                if op == "unsuspend":
+                    w.sql("UPDATE keys SET probed=0 WHERE workspace_id=:ws")
+                    if line.get("by") == "owner": lifted[w.ws] = line["at"]
+                for old in line.get("keys", ()): w.sql("UPDATE keys SET probed=1 WHERE workspace_id=:ws AND hash=:old", old=old)
+                continue
             row = w.one("SELECT agent FROM keys WHERE workspace_id=:ws AND hash=:old", old=line.get("old", ""))
             if not row: continue
             if op == "revoke": w.remove_agent(row["agent"])
@@ -837,6 +862,12 @@ def apply_journal():
             elif op == "replace": w.set_key(row["agent"], line["new"])
             w.record("admin", "", "withdrawn-again", "ok", {"id": row["agent"]} if row["agent"] else {})
             done["keys withdrawn"] += 1
+        for ws, line in last.items():
+            # Only the last line about a workspace says whether it is suspended, and how.
+            on, by = (line["at"], line.get("by", "operator")) if line["op"] == "suspend" else ("", "")
+            done["suspensions"] += conn.execute("SELECT COUNT(*) FROM workspaces WHERE id=? AND suspended_by!=?", (ws, by)).fetchone()[0]
+            conn.execute("UPDATE workspaces SET suspended=?, suspended_by=? WHERE id=? AND (suspended_by!=? OR suspended<?)", (on, by, ws, by, on))
+            conn.execute("UPDATE workspaces SET lifted=? WHERE id=? AND lifted<?", (lifted.get(ws, ""), ws, lifted.get(ws, "")))
         left = [line["ws"] for line in lines if line["op"] == "delete" and not remove_folder(line["ws"])]
         since = now(-JOURNAL_DAYS * DAY)
         if head["since"] < since and any(line["at"] < since for line in lines):
@@ -858,7 +889,7 @@ def empty_wal(conn):
 
 
 # --------------------------------------------------- workspaces and keys
-Key = namedtuple("Key", "ws agent hash suspended blocked")  # agent is empty for the owner key
+Key = namedtuple("Key", "ws agent hash suspended blocked")  # agent is empty for the owner key, suspended is a kind or empty
 
 def new_key(kind):
     key = f"brg_{kind}_" + secrets.token_urlsafe(32)
@@ -872,7 +903,7 @@ def who_is(given):
     hashed = token_hash(given)
     conn = connect()
     # The one statement on this table that is not limited to a workspace.
-    try: row = conn.execute("SELECT workspace_id, agent, hash, (SELECT suspended FROM workspaces WHERE id=workspace_id), "
+    try: row = conn.execute("SELECT workspace_id, agent, hash, (SELECT suspended_by FROM workspaces WHERE id=workspace_id), "
                             "blocked FROM keys WHERE hash=?", (hashed,)).fetchone()
     finally: conn.close()
     return Key(*row) if row and hmac.compare_digest(row["hash"], hashed) else None
@@ -889,7 +920,7 @@ def check_workspace_name(name):
 def add_workspace(conn, name, email=None, mailbox=None, terms=""):
     """Within a transaction of the caller."""
     ws, (owner_key, hashed), at = nid(), new_key("owner"), now()
-    conn.execute("INSERT INTO workspaces VALUES(?,?,?,?,?,?,?,'')", (ws, name, email, mailbox, at, at if terms else "", terms))
+    conn.execute("INSERT INTO workspaces VALUES(?,?,?,?,?,?,?,'','','')", (ws, name, email, mailbox, at, at if terms else "", terms))
     w = Workspace(conn, ws)
     w.set_key("", hashed)
     w.record("admin", "", "create-workspace", "ok")
@@ -914,7 +945,7 @@ def rotate_token(ws, key=None):
     owner_key, hashed = new_key("owner")
     conn = connect()
     try:
-        w = Workspace(conn, ws, key)
+        w = Workspace(conn, ws, key, "rotate")
         w.begin()  # checks the key in the same transaction: it replaces itself only once
         if not w.exists(): raise ToolError("workspace not found")
         # These entries are never removed, so their number needs a limit.
@@ -930,11 +961,12 @@ def rotate_token(ws, key=None):
 def workspace_overview(key):
     conn = connect()
     try:
-        w = Workspace(conn, key.ws, key)
+        w = Workspace(conn, key.ws, key, "overview")
         w.begin(False)
         row = conn.execute("SELECT name, created FROM workspaces WHERE id=?", (key.ws,)).fetchone()
         made = {r["agent"]: r for r in w.sql("SELECT agent, created, blocked FROM keys WHERE workspace_id=:ws")}
         return {"workspace_id": key.ws, "name": row["name"], "created": row["created"], "owner_key_created": made[""]["created"],
+                "suspended": w.suspension(),
                 "agents": [{**x, "key_created": made[x["name"]]["created"], "blocked_until": blocked_until(made[x["name"]]["blocked"])}
                            for x in w.agents()]}
     finally: conn.close()
@@ -946,7 +978,7 @@ def change_agent_key(key, action, name):
     name = check_value("name", name, AGENT)
     conn = connect()
     try:
-        w = Workspace(conn, key.ws, key)
+        w = Workspace(conn, key.ws, key, action)
         w.begin()
         there = w.one("SELECT 1 FROM agents WHERE workspace_id=:ws AND name=:name", name=name)
         if action == "create":
@@ -1014,7 +1046,7 @@ def remove_workspace(ws, key=None, name=None):
     check_value("workspace_id", ws, ID)
     conn = connect()
     try:
-        w = Workspace(conn, ws, key)
+        w = Workspace(conn, ws, key, "delete")
         w.begin()
         row = conn.execute("SELECT name FROM workspaces WHERE id=?", (ws,)).fetchone()
         if not row: raise ToolError("workspace not found")
@@ -1027,26 +1059,53 @@ def remove_workspace(ws, key=None, name=None):
     finally: conn.close()
     return {"deleted": True, "files": "removed" if gone else "some could not be removed yet; the server tries again when it starts"}
 
-def suspend_workspace(ws, on=True, why=None):
-    """Refuse every key of a workspace, the owner's as well, and keep its data.
-    Holds from the moment this is committed, also for calls that are under way,
-    see Workspace.begin. For the operator, and for Guard, which says why."""
+def suspend_workspace(ws, hold="", why=None):
+    """Refuse the keys of a workspace, except for what STILL leaves its owner,
+    and keep its data. Holds from the moment this is committed, also for calls
+    that are under way, see Workspace.begin. For the operator, whose suspension
+    takes the place of an automatic one, and for Guard, which says why."""
     check_value("workspace_id", ws, ID)
+    if hold not in ("", "legal-hold"): raise BadParams("the only word that can follow the workspace id is legal-hold")
+    kind = "automatic" if why else "hold" if hold else "operator"
     conn = connect()
     try:
         w = Workspace(conn, ws)
         w.begin()
         if not w.exists(): raise ToolError("workspace not found")
-        if why and conn.execute("SELECT 1 FROM workspaces WHERE id=? AND suspended!=''", (ws,)).fetchone():
-            return {"workspace_id": ws, "suspended": on}  # by the operator meanwhile
-        conn.execute("UPDATE workspaces SET suspended=? WHERE id=?", (now() if on else "", ws))
-        if not on: w.forgive()  # or the next strike would suspend it again
-        w.record("admin", "", "suspend" if on else "unsuspend", "ok", why)
-        commit_withdrawal(conn, "suspend" if on else "unsuspend", ws)
+        if why and w.suspension(): return {"workspace_id": ws, "suspended": True}  # by the operator meanwhile
+        conn.execute("UPDATE workspaces SET suspended=?, suspended_by=? WHERE id=?", (now(), kind, ws))
+        w.record("admin", "", "suspend", "ok", why or {"by": "legal hold" if hold else "the operator"})
+        # So that the owner has to withdraw the same keys after a restore.
+        keys = [r["hash"] for r in w.sql("SELECT hash FROM keys WHERE workspace_id=:ws AND probed!=0")]
+        commit_withdrawal(conn, "suspend", ws, by=kind, keys=keys)
     finally: conn.close()
-    return {"workspace_id": ws, "suspended": on}
+    return {"workspace_id": ws, "suspended": True, "by": kind}
 
-def unsuspend_workspace(ws): return suspend_workspace(ws, False)
+def unsuspend_workspace(ws, key=None):
+    """Lift a suspension of either kind, with the blocks of its keys and what was
+    counted, or the next strike would suspend it again. The owner can do this
+    with an automatic one, when the keys that led to it are withdrawn, and not
+    again for the next one within LIFT_DAYS."""
+    check_value("workspace_id", ws, ID)
+    conn = connect()
+    try:
+        w = Workspace(conn, ws, key, "unsuspend")
+        w.begin()
+        if not w.exists(): raise ToolError("workspace not found")
+        state = w.suspension()
+        if key:
+            if not state: raise ToolError("this workspace is not suspended")
+            if not state["owner_can_lift"]:
+                raise ToolError(f"this is the second automatic suspension within {LIFT_DAYS} days: only the operator of this server can lift it")
+            if state["replace_or_revoke_first"]:
+                raise ToolError("first replace or revoke the key of: " + ", ".join(state["replace_or_revoke_first"]))
+            conn.execute("UPDATE workspaces SET lifted=? WHERE id=?", (now(), ws))
+        conn.execute("UPDATE workspaces SET suspended='', suspended_by='' WHERE id=?", (ws,))
+        w.forgive()
+        w.record("admin", "", "unsuspend", "ok", {"by": "the owner" if key else "the operator"})
+        commit_withdrawal(conn, "unsuspend", ws, by="owner" if key else "operator")
+    finally: conn.close()
+    return {"workspace_id": ws, "suspended": False}
 
 def list_workspaces(email=None):
     """For the operator: what is needed to find one, without what its users wrote."""
@@ -1061,7 +1120,7 @@ def list_workspaces(email=None):
                 "SELECT SUM(bytes) FROM tasks WHERE workspace_id=:ws", "SELECT SUM(bytes) FROM posts WHERE workspace_id=:ws",
                 "SELECT SUM(bytes+file_bytes) FROM artifacts WHERE workspace_id=:ws"))
             out.append({"workspace_id": row["id"], "created": row["created"], "last_use": last["created"] if last else "",
-                        "megabytes": round(size / 1e6, 1), "suspended_since": row["suspended"],
+                        "megabytes": round(size / 1e6, 1), "suspended_since": row["suspended"], "suspended_by": row["suspended_by"],
                         "mail_domain": (row["mailbox"] or "").rpartition("@")[2]})
     finally: conn.close()
     return out
@@ -1155,8 +1214,8 @@ def result(**content): return {"notice": NOTICE, **content}
 class Workspace:
     """Everything that a key can reach. The methods named like the tools return
     (result, id of the record concerned). key is None for the server itself."""
-    def __init__(self, conn, ws, key=None):
-        self.conn, self.ws, self.key = conn, ws, key
+    def __init__(self, conn, ws, key=None, doing=""):
+        self.conn, self.ws, self.key, self.doing = conn, ws, key, doing  # doing: see STILL
         self.agent = key.agent if key else ""
         self.entry = {}         # what the audit log says about this call
         self.new_file = ""      # written for this call, removed if the call fails
@@ -1180,15 +1239,15 @@ class Workspace:
         the request has been under way."""
         self.conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         if not self.key: return
-        row = self.one("SELECT hash, (SELECT suspended FROM workspaces WHERE id=workspace_id) AS suspended "
+        row = self.one("SELECT hash, (SELECT suspended_by FROM workspaces WHERE id=workspace_id) AS suspended "
                        "FROM keys WHERE workspace_id=:ws AND agent=:agent", agent=self.agent)
         if not (row and hmac.compare_digest(row["hash"], self.key.hash)): raise Unauthorised
-        if row["suspended"]: raise Suspended
+        if row["suspended"] and (self.agent or self.doing not in STILL[row["suspended"]]): raise Suspended(row["suspended"])
 
     def exists(self): return bool(self.conn.execute("SELECT 1 FROM workspaces WHERE id=?", (self.ws,)).fetchone())
 
     def set_key(self, agent, hashed):
-        self.sql("INSERT OR REPLACE INTO keys VALUES(:ws,:agent,:hash,:at,0)", agent=agent, hash=hashed, at=now())
+        self.sql("INSERT OR REPLACE INTO keys VALUES(:ws,:agent,:hash,:at,0,0)", agent=agent, hash=hashed, at=now())
 
     def key_hash(self, agent):
         row = self.one("SELECT hash FROM keys WHERE workspace_id=:ws AND agent=:agent", agent=agent)
@@ -1203,9 +1262,18 @@ class Workspace:
         """Lift the blocks of its keys and forget its strikes, within a
         transaction of the caller. How many there were."""
         n = (self.sql("DELETE FROM strikes WHERE workspace_id=:ws").rowcount
-             + self.sql("UPDATE keys SET blocked=0 WHERE workspace_id=:ws AND blocked!=0").rowcount)
+             + self.sql("UPDATE keys SET blocked=0, probed=0 WHERE workspace_id=:ws AND (blocked!=0 OR probed!=0)").rowcount)
         if n: self.record("admin", "", "unblock", "ok")
         return n
+
+    def suspension(self):
+        """What the owner has to know about it, or None."""
+        row = self.conn.execute("SELECT suspended, suspended_by, lifted FROM workspaces WHERE id=?", (self.ws,)).fetchone()
+        if not row["suspended"]: return None
+        since, lifted = (datetime.datetime.fromisoformat(x) if x else None for x in (row["suspended"], row["lifted"]))
+        again = bool(lifted) and since - lifted < datetime.timedelta(days=LIFT_DAYS)
+        return {"since": row["suspended"], "by": row["suspended_by"], "owner_can_lift": row["suspended_by"] == "automatic" and not again,
+                "replace_or_revoke_first": [r["agent"] for r in self.sql("SELECT agent FROM keys WHERE workspace_id=:ws AND probed!=0 ORDER BY agent")]}
 
     def erase(self):
         """Every row about this workspace, within a transaction of the caller."""
@@ -1683,7 +1751,7 @@ def allow_export(key):
     """Count and log an export before it begins."""
     conn = connect()
     try:
-        w = Workspace(conn, key.ws, key)
+        w = Workspace(conn, key.ws, key, "export")
         w.begin()
         if w.today("export") >= MAX_EXPORTS_PER_DAY: raise ToolError(f"{MAX_EXPORTS_PER_DAY} exports in a day: try again tomorrow")
         w.record("admin", "", "export", "ok")
@@ -1697,7 +1765,7 @@ def write_export(key, out):
     checks the key again. The table of contents of a ZIP comes last, and is not
     written after an error, so a download that was cut off does not open."""
     conn = connect()
-    w = Workspace(conn, key.ws, key)
+    w = Workspace(conn, key.ws, key, "export")
     archive = zipfile.ZipFile(out, "w")  # stored, not compressed: that costs little processor time
     def read(statement, **values):
         w.begin(False)
@@ -1730,7 +1798,7 @@ def write_export(key, out):
             except FileNotFoundError: source = None  # pushed out meanwhile
             if not source: missing.append(name); continue
             with source, entry("files/" + name) as f:
-                while piece := source.read(262_144): f.write(piece)
+                while piece := source.read(PIECE): f.write(piece)
         with entry("manifest.json") as f:
             f.write(encode({"format": "muse-claude-code-mcp-bridge export 1", "exported_at": now(), "workspace": about,
                             "rows": counts, "files": len(files) - len(missing), "files_missing": missing}))
@@ -1839,12 +1907,18 @@ NOTICE_MAILS = {
     "/owner/delete": ("Your bridge workspace was deleted",
                       "Your workspace on the agent bridge at {url} was deleted, with everything in it. This cannot be undone. Backups that "
                       "still hold it are removed after at most {days} days. This is the last message to this address." + NOTICE_END),
+    "key-blocked": ("A key of your bridge workspace is blocked",
+                    "In your workspace on the agent bridge at {url} the key of the agent {agent} is blocked for {minutes} minutes. It was used, again "
+                    "and again, for things that your workspace does not have, to write in the name of another agent, or without a pause after it was "
+                    "told to wait. Your data and the other keys are not affected.\n\nThis can be an agent that is set up wrongly, or somebody who got "
+                    "hold of the key. If you do not know the reason, replace or revoke the key now, with your owner key. If a key goes on naming what "
+                    "belongs to others after the blocks, the whole workspace is suspended.\n"),
     "suspended": ("Your bridge workspace was suspended",
-                  "Your workspace on the agent bridge at {url} was suspended automatically. An agent key of it was used, again and again, to ask "
-                  "for things that belong to other workspaces or to write in the name of another agent, also after its keys had been blocked for a "
-                  "while. Your data is kept. No key of the workspace works for now, your owner key included.\n\nThis can be an agent that is set "
-                  "up wrongly, or somebody who got hold of a key. Whoever runs this server can see what was counted and can lift the suspension. "
-                  "Replace the keys of your agents after that.\n")}
+                  "Your workspace on the agent bridge at {url} was suspended automatically, because of the agent {agent}. An agent key was used, again "
+                  "and again, to ask for things that belong to other workspaces or to write in the name of another agent, also after two blocks. Your "
+                  "data is kept. No agent key works for now.\n\nYour owner key still works: with it you can list, replace and revoke agent keys, export "
+                  "the workspace and delete it. When you have replaced or revoked the keys that led to this, you can lift the suspension yourself, with "
+                  "POST {url}/owner/unsuspend. Only if you did that in the last {again} days already, whoever runs this server has to lift it.\n")}
 
 def prune_signups():
     conn = connect()
@@ -1875,12 +1949,12 @@ class Mail:
 
 def mail_paused(): return time.monotonic() < Mail.paused
 
-def deliver(to, subject, body, token=""):
+def deliver(to, subject, body, token="", **named):
     """True if the mail service took the message. Stops for an hour when it says
     that there were too many, or keeps failing: to go on would harm the sender
     address, and nobody would get a message anyway."""
     if mail_paused(): return log("message not sent: paused")
-    try: SENDER(to, subject, body.format(url=PUBLIC_URL, token=token, days=BACKUP_DAYS))
+    try: SENDER(to, subject, body.format(url=PUBLIC_URL, token=token, days=BACKUP_DAYS, **named))
     except Exception as e:
         code = getattr(e, "code", "")
         log("sign-up message not sent:" if token else "notice not sent:", type(e).__name__, code)
@@ -1918,7 +1992,7 @@ def begin_signup(email, network):
             conn.execute("DELETE FROM signups WHERE token_hash=?", (token_hash(token),))
     finally: conn.close()
 
-def send_notice(path, email): deliver(email, *NOTICE_MAILS[path])
+def send_notice(path, email, named): deliver(email, *NOTICE_MAILS[path], **named)
 
 def owner_address(ws):
     conn = connect()
@@ -1926,14 +2000,15 @@ def owner_address(ws):
     finally: conn.close()
     return row["email"] if row and mail_on() else None
 
-def notify(jobs, path, ws, to):
+def notify(jobs, path, ws, to, **named):
     """Leave a message for the mail thread. Whether it can be sent changes
-    nothing about what was done."""
+    nothing about what was done. named: what the text says besides, never
+    anything that a request brought along."""
     if not to: return
     full = LIMITS.take_all(((("notice", path, ws), NOTICES_PER_WORKSPACE, DAY), (("notices", path), NOTICES_PER_DAY, DAY)))
     try:
         if full is not None: raise queue.Full
-        jobs.put_nowait(("notice", path, to))
+        jobs.put_nowait(("notice", path, to, named))
     except queue.Full: log("notice not sent, too many:", path, "for workspace", ws)
 
 def serve_mail(jobs):
@@ -1992,18 +2067,40 @@ def tool_payload(rid, out):
 def rpc_error(rid, code, message):
     return encode({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
 
+LONG_TEXT = re.compile(rb'"([A-Za-z0-9+/= \\]{4096,})"')
+TOO_LONG = "only content_base64 can be that long, and only as plain base64"
+def take_attachment(raw):
+    """(request, mark, attachment) for a large request: the attachment is taken
+    out, with the mark in its place, before anything is decoded. Parsed as a
+    whole, a request can take ten times its size, since one character that needs
+    four bytes makes all of them take four. A small one stays as it is."""
+    if len(raw) <= MAX_REST: return raw, "", ""
+    found = max(LONG_TEXT.finditer(raw), key=lambda m: m.end() - m.start(), default=None)
+    if not found or len(raw) - (found.end() - found.start()) > MAX_REST: raise BadParams(TOO_LONG)
+    (begin, end), mark = found.span(1), secrets.token_hex(16)
+    rest, text = bytes(raw[:begin]) + mark.encode() + bytes(raw[end:]), bytes(raw[begin:end])
+    if isinstance(raw, bytearray): raw.clear()  # one copy less, whoever else holds it
+    # Line breaks and slashes can come escaped, everything else would not be base64.
+    if re.search(rb"\\(?![nrt/])", text): raise BadParams(TOO_LONG)
+    return rest, mark, json.loads(b'"' + text + b'"') if b"\\" in text else text.decode("ascii")
+
 def handle_rpc(key, raw):
     """(HTTP status, body bytes or None) for one JSON-RPC request."""
     # Many tiny values take far more memory once parsed than on the wire. Only
     # content_base64 is ever large, and base64 has none of these characters.
     if sum(raw.count(c) for c in (b"[", b"{", b",")) > MAX_PARTS:
         return 400, rpc_error(None, -32600, "the request has too many parts")
-    try:
-        text = raw.decode("utf-8")
-        if isinstance(raw, bytearray): raw.clear()  # one copy less of a large one, whoever else holds it
-        req = json.loads(text)
-        del text
+    try: raw, mark, attachment = take_attachment(raw)
+    except BadParams as e: return 400, rpc_error(None, -32600, str(e))
+    try: req = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError): return 400, rpc_error(None, -32700, "body is not valid JSON")
+    if mark:
+        # Where it was taken from is only known now. Anywhere else it is refused.
+        args = req.get("params") if isinstance(req, dict) else None
+        args = args.get("arguments") if isinstance(args, dict) else None
+        if not isinstance(args, dict) or args.get("content_base64") != mark: return 400, rpc_error(None, -32600, TOO_LONG)
+        args["content_base64"] = attachment
+        del attachment
     if not isinstance(req, dict): return 400, rpc_error(None, -32600, "body must be one JSON-RPC object")
     rid, method, p = req.get("id"), req.get("method"), req.get("params")
     try:
@@ -2043,7 +2140,8 @@ class Limits:
         self.lock = threading.Lock()
         self.recent, self.active, self.inflight = defaultdict(deque), {}, 0  # recent: (until, amount)
         self.taken = 0
-        self.large, self.working, self.answers = threading.Lock(), threading.BoundedSemaphore(MAX_WORKING), 0
+        self.large, self.working, self.answers = threading.Lock(), threading.BoundedSemaphore(MAX_WORKING), Counter()
+        self.held = 0  # bytes of MAX_HELD, inflight and answers included
         self.traffic = {}  # workspace: (until, bytes sent since its day began)
 
     def _live(self, key):
@@ -2075,10 +2173,10 @@ class Limits:
             n, total, turn = self.active.get(ws) or (0, 0, threading.Lock())
             if n >= (most or MAX_WORKSPACE_REQUESTS) or total + size > MAX_WORKSPACE_INFLIGHT:
                 return 429, "too many requests in progress"
-            if shared and self.inflight + shared > MAX_INFLIGHT:
+            if shared and (self.inflight + shared > MAX_INFLIGHT or self.held + shared > MAX_HELD):
                 return 503, "too many large requests on this server, retry in a minute"
             self.active[ws] = (n + 1, total + size, turn)
-            self.inflight += shared
+            self.inflight += shared; self.held += shared
 
     @contextlib.contextmanager
     def room(self, size):
@@ -2096,17 +2194,19 @@ class Limits:
             for lock in held: lock.release()
 
     @contextlib.contextmanager
-    def holding(self, size):
-        """While a client takes its answer. Gives False if too many large ones
-        are waiting for that."""
-        size = size if size > BIG_ANSWER else 0
+    def holding(self, ws, size):
+        """While a client takes its answer. Gives False if too much is waiting
+        for that already, on the whole server or for this workspace."""
+        size = size if size > SMALL_BODY else 0
         with self.lock:
-            fits = self.answers + size <= MAX_ANSWERS or not size
+            fits = not size or (self.held + size <= MAX_HELD and self.answers[ws] + size <= MAX_WORKSPACE_ANSWERS)
             if not fits: size = 0
-            self.answers += size
+            self.held += size; self.answers[ws] += size
         try: yield fits
         finally:
-            with self.lock: self.answers -= size
+            with self.lock:
+                self.held -= size; self.answers[ws] -= size
+                if not self.answers[ws]: del self.answers[ws]
 
     def sent(self, ws, size=0):
         """Bytes sent for a workspace today, size included."""
@@ -2121,14 +2221,18 @@ class Limits:
         with self.lock:
             n, total, turn = self.active[ws]
             self.active[ws] = (n, total - size, turn)
-            self.inflight -= size if size > SMALL_BODY else 0
+            self.freed(size)
 
     def leave(self, ws, size):
         with self.lock:
             n, total, turn = self.active[ws]
             if n > 1: self.active[ws] = (n - 1, total - size, turn)
             else: del self.active[ws]
-            self.inflight -= size if size > SMALL_BODY else 0
+            self.freed(size)
+
+    def freed(self, size):
+        """A body is gone. Under the lock of the caller."""
+        if size > SMALL_BODY: self.inflight -= size; self.held -= size
 
     @contextlib.contextmanager
     def turn(self, ws, most=None):
@@ -2217,8 +2321,11 @@ class Guard:
 
     With a valid key it is that key, whatever the address. PROBES are what takes
     intent or a badly wrong set-up: at the third block for them the workspace is
-    suspended. A key that only misses is blocked and never suspended. The owner
-    key is not blocked, so that the owner can always withdraw the others.
+    suspended. A block only counts as the next step when the one before is over,
+    whatever the number of keys, so there is always time between the steps, and
+    the owner is told about each block. A key that only misses is blocked and
+    never suspended. The owner key is not blocked, and an automatic suspension
+    leaves it what is needed to withdraw the others, see STILL.
 
     What is counted is in memory, for one window. Blocks and strikes are in the
     database. A request that is refused because of a block is not counted."""
@@ -2333,29 +2440,36 @@ class Guard:
             # Probes count for the workspace, or each further key would begin at
             # the first step. Misses count for the agent, whatever its key.
             who = "" if probe else key.agent
-            strikes, evidence = one_more(w.one("SELECT * FROM strikes WHERE workspace_id=:ws AND agent=:who", who=who), seen, t)
+            row = w.one("SELECT * FROM strikes WHERE workspace_id=:ws AND agent=:who", who=who)
+            # Another key while a step is being served: blocked as well, but the same step.
+            serving = bool(row) and seconds_left(row["until"], t) > 0
+            strikes, evidence = (row["strikes"], Counter(json.loads(row["evidence"])) + seen) if serving else one_more(row, seen, t)
             minutes = BLOCK_STEPS[min(strikes, 2) - 1]
-            w.sql("UPDATE keys SET blocked=:until WHERE workspace_id=:ws AND agent=:agent", until=t + minutes * 60, agent=key.agent)
-            w.sql("INSERT OR REPLACE INTO strikes VALUES(:ws,:who,:strikes,:t,:evidence)", who=who, strikes=strikes, t=t, evidence=dumps(evidence))
+            if probe and strikes == 1 and not serving: w.sql("UPDATE keys SET probed=0 WHERE workspace_id=:ws")  # from before the quiet days
+            w.sql("UPDATE keys SET blocked=:until, probed=MAX(probed,:probed) WHERE workspace_id=:ws AND agent=:agent",
+                  until=t + minutes * 60, probed=int(probe), agent=key.agent)
+            w.sql("INSERT OR REPLACE INTO strikes VALUES(:ws,:who,:strikes,:struck,:evidence,:until)", who=who, strikes=strikes,
+                  struck=row["struck"] if serving else t, evidence=dumps(evidence), until=row["until"] if serving else t + minutes * 60)
             # Agents can read this, so it does not say which ids exist elsewhere.
             w.record("admin" if probe else "call", key.agent, "block-key", "ok",
                      {"minutes": minutes, "strike": strikes, "signals": sum(seen.values()), "reason": KEY_BLOCKED})
             conn.execute("COMMIT")
         finally: conn.close()
         log(f"a key of workspace {key.ws} is blocked for {minutes} minutes, strike {strikes}:", counted(seen))
-        if not probe or strikes < len(BLOCK_STEPS): return
+        if not probe or serving or strikes < len(BLOCK_STEPS):
+            return notify(self.jobs, "key-blocked", key.ws, owner_address(key.ws), agent=key.agent, minutes=minutes)
         # The key is blocked already, in case this fails.
         suspend_workspace(key.ws, why={"by": "automatic blocking", "strikes": strikes, "signals": sum(evidence.values()), "reason": KEY_BLOCKED})
         log(f"ALERT: workspace {key.ws} is suspended by automatic blocking, strike {strikes}:", counted(evidence) +
-            f". To lift it: server.py unsuspend-workspace {key.ws}")
-        notify(self.jobs, "suspended", key.ws, owner_address(key.ws))
+            f". Its owner can lift it, or: server.py unsuspend-workspace {key.ws}")
+        notify(self.jobs, "suspended", key.ws, owner_address(key.ws), agent=key.agent, again=LIFT_DAYS)
 
 GUARD = Guard()
 
-def standing(key):
-    """Why a key cannot be used now, as an answer, or None."""
+def standing(key, doing=""):
+    """Why a key cannot be used now, as an answer, or None. doing: see STILL."""
     if not key: return Unauthorised.answer
-    if key.suspended: return Suspended.answer
+    if key.suspended and (key.agent or doing not in STILL[key.suspended]): return Suspended(key.suspended).answer
     left = seconds_left(key.blocked, CLOCK())
     return (429, {"error": f"this key is blocked for a while: {KEY_BLOCKED}"}, {"Retry-After": str(left)}) if left else None
 
@@ -2367,7 +2481,10 @@ def prune_blocks(conn):
     old = t - BLOCK_QUIET_DAYS * DAY + PRUNE_SECONDS
     conn.execute("DELETE FROM blocks WHERE struck<=? OR struck>?", (old, t + HOUR))
     for row in conn.execute("SELECT id FROM workspaces WHERE suspended=''").fetchall():
-        Workspace(conn, row["id"]).sql("DELETE FROM strikes WHERE workspace_id=:ws AND struck<=:old", old=old)
+        w = Workspace(conn, row["id"])
+        w.sql("DELETE FROM strikes WHERE workspace_id=:ws AND struck<=:old", old=old)
+        w.sql("UPDATE keys SET probed=0 WHERE workspace_id=:ws AND probed!=0 AND NOT EXISTS "
+              "(SELECT 1 FROM strikes WHERE workspace_id=:ws AND agent='')")
     GUARD.forget()
 
 def list_blocks():
@@ -2677,7 +2794,7 @@ class H(BaseHTTPRequestHandler):
             with LIMITS.turn(share, cpu) as busy: answer = refuse(429, busy) if busy else work(raw)
             del raw
             LIMITS.shrink(share, length); length = 0
-            with LIMITS.holding(len(answer[1]) if isinstance(answer[1], bytes) else 0) as fits:
+            with LIMITS.holding(share, len(answer[1]) if isinstance(answer[1], bytes) else 0) as fits:
                 if not fits: answer = refuse(503, "the call was carried out, but too many large answers wait on this server; read the result in a minute")
                 self._send(*answer)
         finally: LIMITS.leave(share, length)
@@ -2703,7 +2820,7 @@ class H(BaseHTTPRequestHandler):
         cannot talk it into this as easily, and keys do not end up in a chat."""
         key = who_is(self._bearer())
         if not key: return self._wrong_key()
-        refused = standing(key)
+        refused = standing(key, OWNER_DOES[path if post or path == "/owner/export" else ""])
         if refused: return self._refuse(*refused)
         if key.agent: return self._refuse(403, "the owner key of the workspace is needed")
         if not LIMITS.take(("owner", key.ws), OWNER_RATE): return self._refuse(429, "rate limit, retry in a minute")
@@ -2712,7 +2829,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 if not post: return 200, workspace_overview(key)
                 req = {}
-                if path != "/rotate-token":
+                if path not in ("/rotate-token", "/owner/unsuspend"):
                     try: req = json.loads(raw.decode("utf-8"))
                     except (ValueError, RecursionError): req = None
                     # Nothing else is accepted, so nobody can believe that another workspace was named.
@@ -2738,8 +2855,9 @@ class H(BaseHTTPRequestHandler):
         try:
             if LIMITS.enter("exports", 0, MAX_EXPORTS): return self._refuse(503, "too many exports on this server, retry in a few minutes")
             try:
-                with LIMITS.turn(share) as busy:
+                with LIMITS.turn(share) as busy, LIMITS.holding(share, EXPORT_HELD) as fits:
                     if busy: return self._refuse(429, busy)
+                    if not fits: return self._refuse(503, "the server is busy, retry in a few minutes")
                     try: allow_export(key)
                     except Unauthorised as e: return self._refuse(*e.answer)
                     except ToolError as e: return self._refuse(429, str(e))
@@ -2752,7 +2870,7 @@ class H(BaseHTTPRequestHandler):
                                         "X-Content-Type-Options": "nosniff"}.items(): self.send_header(name, value)
                     self.end_headers()
                     out = Sender(self.connection, EXPORT_SECONDS)
-                    buffered = io.BufferedWriter(out, 262_144)
+                    buffered = io.BufferedWriter(out, PIECE)
                     write_export(key, buffered)
                     buffered.flush()
             except Unauthorised: log("export stopped, the key was replaced or the workspace deleted:", key.ws)
@@ -2903,10 +3021,12 @@ class H(BaseHTTPRequestHandler):
         if not found: return self._send(404, {"error": "not found"})
         try: f = open(w.path(name), "rb")
         except FileNotFoundError: return self._send(404, {"error": "not found"})
-        LIMITS.sent(key.ws, os.fstat(f.fileno()).st_size)
-        with f: self._send(200, f, {"Content-Type": "application/octet-stream",
-                                    "Content-Disposition": f'attachment; filename="{name}"',
-                                    "Content-Security-Policy": "default-src 'none'; sandbox"})
+        with f, LIMITS.holding(key.ws, PIECE) as fits:
+            if not fits: return self._refuse(503, "too many downloads on this server, retry in a minute")
+            LIMITS.sent(key.ws, os.fstat(f.fileno()).st_size)
+            self._send(200, f, {"Content-Type": "application/octet-stream",
+                                "Content-Disposition": f'attachment; filename="{name}"',
+                                "Content-Security-Policy": "default-src 'none'; sandbox"})
 
     def _send(self, code, body, headers=None):
         """body: an object for JSON, bytes, an open file, or None."""
@@ -2921,7 +3041,7 @@ class H(BaseHTTPRequestHandler):
                            **(headers or {})}.items(): self.send_header(key, value)
         self.end_headers()
         while body or stream:
-            if not body: body = stream.read(262_144)
+            if not body: body = stream.read(PIECE)
             if not body: break
             self.connection.settimeout(max(0.001, until - time.monotonic()))
             self.wfile.write(body); body = b""
@@ -2953,7 +3073,10 @@ OWNER_POSTS = {
     "/owner/agents/replace": lambda key, name: (200, change_agent_key(key, "replace", name)),
     "/owner/agents/revoke": lambda key, name: (200, change_agent_key(key, "revoke", name)),
     "/owner/delete": lambda key, name: (200, delete_workspace(key, name)),
+    "/owner/unsuspend": lambda key, name: (200, unsuspend_workspace(key.ws, key)),
     "/rotate-token": lambda key, name: (200, rotate_token(key.ws, key))}
+OWNER_DOES = {"": "overview", "/owner/agents": "create", "/owner/agents/replace": "replace", "/owner/agents/revoke": "revoke",
+              "/owner/export": "export", "/owner/delete": "delete", "/owner/unsuspend": "unsuspend", "/rotate-token": "rotate"}  # see STILL
 
 
 class Server(ThreadingHTTPServer):
@@ -2999,7 +3122,7 @@ def missing_database(command):
 COMMANDS = {  # what it does, what it needs, fewest and most arguments
     "create-workspace": (create_workspace, '"name"', 1, 1), "rotate-token": (rotate_token, "<workspace id>", 1, 1),
     "reset-limits": (reset_limits, "<workspace id>", 1, 1), "list-workspaces": (list_workspaces, "[email address]", 0, 1),
-    "suspend-workspace": (suspend_workspace, "<workspace id>", 1, 1), "unsuspend-workspace": (unsuspend_workspace, "<workspace id>", 1, 1),
+    "suspend-workspace": (suspend_workspace, "<workspace id> [legal-hold]", 1, 2), "unsuspend-workspace": (unsuspend_workspace, "<workspace id>", 1, 1),
     "list-blocks": (list_blocks, "", 0, 0), "unblock": (unblock, "<id, address or workspace id>", 1, 1), "clear-blocks": (clear_blocks, "", 0, 0),
     "delete-workspace": (remove_workspace, "<workspace id>", 1, 1), "apply-journal": (apply_journal, "", 0, 0),
     "new-journal": (new_journal, "", 0, 0)}

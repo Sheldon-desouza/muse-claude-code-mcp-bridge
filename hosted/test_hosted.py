@@ -467,7 +467,7 @@ class Isolation(Case):
         tables = r"\b(FROM|INTO|UPDATE)\s+(keys|agents|policies|tasks|replies|artifacts|posts|presence|strikes|audit)\b"
         # Finding out whose key it is cannot be limited to a workspace. It gives
         # nothing away without the key, and there is only this one.
-        login = ("SELECT workspace_id, agent, hash, (SELECT suspended FROM workspaces WHERE id=workspace_id), "
+        login = ("SELECT workspace_id, agent, hash, (SELECT suspended_by FROM workspaces WHERE id=workspace_id), "
                  "blocked FROM keys WHERE hash=?")
         self.assertEqual(inspect.getsource(self.b.m).count("FROM keys WHERE hash=?"), 1)
         self.assertIn("FROM keys WHERE hash=?", inspect.getsource(self.b.m.who_is))
@@ -1511,7 +1511,7 @@ class Deletion(Case):
             self.b.tool(t, "bridge_presence", from_="muse", doing="Sesame-doing")
             self.b.tool(t, "bridge_set_tool_policy", from_="muse", tool="email.send", policy="go-ahead")
         with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn:
-            for t in (self.a, self.other): conn.execute("INSERT INTO strikes VALUES(?,'',1,?,'{}')", (t.id, int(time.time())))
+            for t in (self.a, self.other): conn.execute("INSERT INTO strikes VALUES(?,'',1,?,'{}',0)", (t.id, int(time.time())))
         self.folder = os.path.join(self.b.files, self.a.id)
     def delete(self, name, key=None): return self.b.owner(key or self.a.owner, "/owner/delete", name)
     def count(self, ws):
@@ -1721,7 +1721,7 @@ class Signup(SignupCase):
             conn.execute("UPDATE workspaces SET mailbox='hand@example.com' WHERE id=?", (self.a.id,))
         self.assertEqual((self.confirm(self.token())[0], self.workspaces()), (410, 3))
         with self.assertRaises(sqlite3.IntegrityError), contextlib.closing(sqlite3.connect(self.b.db)) as conn:
-            conn.execute("INSERT INTO workspaces VALUES('x','x','x','you@example.com','x','','','')")
+            conn.execute("INSERT INTO workspaces VALUES('x','x','x','you@example.com','x','','','','','')")
 
     def test_messages_to_one_address_are_limited_without_saying_so(self):
         answers = {self.ask()[::2] for _ in range(8)}
@@ -1833,7 +1833,7 @@ class Signup(SignupCase):
         self.ask(); self.b.m.WORKSPACE_CAP = 3
         with contextlib.closing(sqlite3.connect(self.b.db, isolation_level=None)) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("INSERT INTO workspaces VALUES('x','x',NULL,NULL,'x','','','')")
+            conn.execute("INSERT INTO workspaces VALUES('x','x',NULL,NULL,'x','','','','','')")
             got = []
             t = threading.Thread(target=lambda: got.append(self.confirm(self.token())[0])); t.start()
             time.sleep(0.4); self.assertEqual(got, [])
@@ -2091,7 +2091,7 @@ class Journal(Case):
         self.b.owner(self.a.owner, "/owner/agents/revoke", "muse"); self.b.m.suspend_workspace(self.a.id); self.b.m.unsuspend_workspace(self.a.id)
         self.b.http("POST", "/rotate-token", self.a.owner, b"")
         self.assertEqual([(x["op"], set(x) - {"id", "at", "op"}) for x in self.journal()],
-                         [("journal", {"since"}), ("revoke", {"ws", "old"}), ("suspend", {"ws"}), ("unsuspend", {"ws"}), ("replace", {"ws", "old", "new"})])
+                         [("journal", {"since"}), ("revoke", {"ws", "old"}), ("suspend", {"ws", "by", "keys"}), ("unsuspend", {"ws", "by"}), ("replace", {"ws", "old", "new"})])
         self.assertNotIn("muse", open(self.b.m.JOURNAL).read()); self.assertNotIn("brg_", open(self.b.m.JOURNAL).read())
         self.assertEqual(stat.S_IMODE(os.stat(self.b.m.JOURNAL).st_mode), 0o600)
 
@@ -2164,8 +2164,9 @@ class Suspension(Case):
     def test_every_key_is_refused_and_nothing_is_lost(self):
         art = self.artifact(content_base64=b64(b"x")); calls = (
             ("POST", "/mcp", self.a, {"id": 1, "method": "ping"}), ("GET", f"/files/{art['id']}", self.a, None),
-            ("GET", "/owner/agents", self.a.owner, None), ("GET", "/owner/export", self.a.owner, None), ("POST", "/owner/delete", self.a.owner, {"name": "A"}),
-            ("POST", "/owner/agents/revoke", self.a.owner, {"name": "muse"}), ("POST", "/rotate-token", self.a.owner, b""))
+            ("GET", "/owner/agents", self.a.owner, None), ("POST", "/owner/agents", self.a.owner, {"name": "x"}), ("POST", "/owner/unsuspend", self.a.owner, b""),
+            ("POST", "/owner/agents/revoke", self.a.owner, {"name": "muse"}), ("POST", "/owner/agents/replace", self.a.owner, {"name": "muse"}),
+            ("POST", "/rotate-token", self.a.owner, b""))
         key, owner = self.b.m.who_is(self.a), self.b.m.who_is(self.a.owner)
         self.b.m.suspend_workspace(self.a.id)
         for call in calls:
@@ -2173,10 +2174,23 @@ class Suspension(Case):
             self.assertEqual(status, 403, call); self.assertIn(b"this workspace is suspended", body)
         # Also a call that was under way.
         with self.assertRaises(self.b.m.Suspended): self.b.m.call(key, "bridge_presence", {})
-        with self.assertRaises(self.b.m.Suspended): self.b.m.delete_workspace(owner, "A")
+        with self.assertRaises(self.b.m.Suspended): self.b.m.rotate_token(self.a.id, owner)
         self.send(self.other)
         self.b.m.unsuspend_workspace(self.a.id)
         self.assertEqual(self.b.http("GET", f"/files/{art['id']}", self.a)[2], b"x")
+
+    def test_the_owner_can_leave_during_a_suspension_by_the_operator(self):
+        """S4-03: export and deletion stay, unless the operator says legal-hold."""
+        self.send(title="Sesame"); self.b.m.suspend_workspace(self.a.id, "legal-hold")
+        for call in (("GET", "/owner/export", self.a.owner), ("POST", "/owner/delete", self.a.owner, {"name": "A"}), ("GET", "/owner/agents", self.a.owner)):
+            status, _, body = self.b.http(*call); self.assertEqual((status, b"legal reasons" in body), (403, True), call)
+        with self.assertRaises(self.b.m.Suspended): self.b.m.delete_workspace(self.b.m.who_is(self.a.owner), "A")
+        self.assertEqual(self.b.m.list_workspaces()[0]["suspended_by"], "hold")
+        self.b.m.suspend_workspace(self.a.id)  # the hold is lifted, the suspension is not
+        self.assertIn("Sesame", str(unzip(self.b.http("GET", "/owner/export", self.a.owner)[2])))
+        self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 403)
+        self.assertEqual(self.b.owner(self.a.owner, "/owner/delete", "A")[0], 200)
+        with self.assertRaises(self.b.m.BadParams): self.b.m.suspend_workspace(self.other.id, "hold")
 
     def test_commands(self):
         m = self.b.m; self.artifact(content_base64=b64(b"x" * 100_000), title="Sesame")
@@ -2201,7 +2215,7 @@ class Suspension(Case):
         self.assertEqual(run("unsuspend-workspace", self.a.id).returncode, 0); self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 200)
         self.assertEqual(json.loads(run("delete-workspace", self.a.id).stdout)["deleted"], True); self.assertEqual(self.b.http("GET", "/owner/agents", self.a.owner)[0], 401)
         self.assertEqual(json.loads(run("apply-journal").stdout), {"applied": {}, "folders_left": 0})
-        for wrong in (("delete-workspace",), ("delete-workspace", "a", "b"), ("list-workspaces", "a", "b"), ("apply-journal", "x"), ("nothing",)):
+        for wrong in (("delete-workspace",), ("suspend-workspace", "a", "b", "c"), ("list-workspaces", "a", "b"), ("apply-journal", "x"), ("nothing",)):
             self.assertIn("usage", run(*wrong).stderr)
         os.unlink(self.b.m.JOURNAL)
         self.assertIn("put it back", run("list-workspaces").stderr); self.assertEqual(run("new-journal").returncode, 0)
@@ -2524,13 +2538,15 @@ class BlockedKeys(BlockCase):
             agents = {x["name"]: x["blocked_until"] for x in self.b.owner(self.other.owner, "/owner/agents", method="GET")[1]["agents"]}
             self.assertEqual((agents["claude-code"], agents["muse"]), ("", m.clock_text(int(self.time) + minutes * 60)))
             self.time += minutes * 60
-        self.assertEqual(self.told(0), [])
+        # The owner is told about each block, before anything is suspended.
+        told = self.told(2)
+        self.assertEqual([x[:2] for x in told], [("B@example.com", "A key of your bridge workspace is blocked")] * 2)
+        for minutes, (_, _, text) in zip((15, 60), told): self.assertIn(f"the key of the agent muse is blocked for {minutes} minutes", text)
         self.probe(10)
         for key in (self.key, mate): self.assertEqual(self.b.http("POST", "/mcp", key, {"id": 1, "method": "ping"})[0], 403)
-        self.assertEqual(self.b.http("GET", "/owner/agents", self.other.owner)[0], 403)
-        [(to, subject, text)] = self.told(1)
-        self.assertEqual((to, subject), ("B@example.com", "Your bridge workspace was suspended")); self.assertIn("https://bridge.example.com was suspended automatically", text)
-        for secret in ("brg_", self.task["id"], self.a.id, "@", "{"): self.assertNotIn(secret, text)
+        to, subject, text = self.told(3)[2]
+        self.assertEqual((to, subject), ("B@example.com", "Your bridge workspace was suspended")); self.assertIn("https://bridge.example.com was suspended automatically, because of the agent muse", text)
+        for secret in ("brg_", self.task["id"], self.a.id, "@", "{"): self.assertNotIn(secret, str([x[2] for x in self.told(3)]))
         self.assertEqual([x["op"] for x in m.read_journal()[1] if x["ws"] == self.other.id], ["suspend"])
         [seen] = m.list_blocks()["workspaces"]
         self.assertEqual((seen["workspace_id"], bool(seen["suspended_since"]), seen["strikes"][0]["strikes"], seen["strikes"][0]["counted"]), (self.other.id, True, 3, {m.FOREIGN: 30}))
@@ -2545,6 +2561,72 @@ class BlockedKeys(BlockCase):
         for secret in ("brg_", self.task["id"], self.a.id, m.FOREIGN): self.assertNotIn(secret, json.dumps(self.audit(self.other, limit=100)) + str(unzip(self.b.http("GET", "/owner/export", self.other.owner)[2])))
         self.assertEqual(self.probe(10)[-1], 200); self.assertEqual(self.strikes(), [(self.other.id, "", 1)])  # from the first step again
 
+    def suspend(self):
+        for wait in (900, 3600, 3600): self.probe(10); self.time += wait
+        self.assertEqual(self.rows("SELECT suspended_by FROM workspaces WHERE id=?", self.other.id), [("automatic",)])
+    def lift(self): return self.b.http("POST", "/owner/unsuspend", self.other.owner, b"")
+
+    def test_three_keys_at_once_are_one_step(self):
+        """S4-03: nothing is suspended before two blocks were served, however many keys there are."""
+        keys = [self.key, self.other.agents["claude-code"], self.b.add_agent(self.other, "helper")]
+        for step, wait in ((1, 900), (2, 3600)):
+            for key in keys: self.assertEqual(self.forge(11, key, "somebody"), [200] * 10 + [429])
+            self.assertEqual((self.strikes(), self.rows("SELECT suspended_by FROM workspaces")), ([(self.other.id, "", step)], [("",), ("",)]))
+            self.assertEqual([self.wait(self.b.http("GET", "/mcp", k)) for k in keys], [(429, wait)] * 3)
+            # Replacing the key does not shorten a step, and a further block does not begin the next one.
+            self.time += wait - 1; new = self.b.owner(self.other.owner, "/owner/agents/replace", "helper")[1]["key"]
+            self.forge(10, new, "somebody"); self.assertEqual(self.strikes(), [(self.other.id, "", step)]); self.time += 1
+            keys[2] = self.b.owner(self.other.owner, "/owner/agents/replace", "helper")[1]["key"]
+        self.forge(10, keys[0], "somebody"); self.assertEqual(self.rows("SELECT suspended_by FROM workspaces WHERE id=?", self.other.id), [("automatic",)])
+
+    def test_the_owner_can_act_and_lift_it_once(self):
+        """S4-03: what the owner key can do during an automatic suspension."""
+        m, owner, mate = self.b.m, self.other.owner, self.other.agents["claude-code"]
+        self.suspend()
+        state = self.b.owner(owner, "/owner/agents", method="GET")[1]["suspended"]
+        self.assertEqual({k: state[k] for k in ("by", "owner_can_lift", "replace_or_revoke_first")}, {"by": "automatic", "owner_can_lift": True, "replace_or_revoke_first": ["muse"]})
+        self.assertEqual(self.b.owner(owner, "/owner/agents", "another")[0], 403)
+        self.assertEqual(self.b.http("GET", "/owner/export", owner)[0], 200)
+        status, _, body = self.lift(); self.assertEqual((status, b"key of: muse" in body), (409, True))
+        self.assertEqual(self.b.http("POST", "/owner/unsuspend", self.key, b"")[0], 403)
+        self.assertEqual(self.b.owner(owner, "/owner/agents/replace", "claude-code")[0], 200); self.assertEqual(self.lift()[0], 409)  # not the one that did it
+        new = self.b.owner(owner, "/owner/agents/replace", "muse")[1]["key"]; self.assertEqual(self.ping(new), 403)
+        self.assertEqual(self.lift()[0], 200)
+        self.assertEqual(([self.ping(k) for k in (new, self.key, mate)], self.strikes()), ([200, 401, 401], []))
+        self.assertEqual(self.lift()[0], 409)
+        # Within seven days it is up to the operator, but the owner can still withdraw keys and leave.
+        self.key = new; self.suspend()
+        self.assertEqual(self.b.owner(owner, "/owner/agents/revoke", "muse")[0], 200)
+        status, _, body = self.lift(); self.assertEqual((status, b"second automatic suspension" in body), (409, True))
+        with contextlib.closing(sqlite3.connect(self.b.db)) as conn, conn: conn.execute("UPDATE workspaces SET lifted=? WHERE id=?", (m.now(-7 * 86_400 - 60), self.other.id))
+        self.assertEqual(self.lift()[0], 200)
+        self.assertEqual([x["op"] for x in m.read_journal()[1] if x["op"].endswith("suspend")], ["suspend", "unsuspend"] * 2)
+
+    def test_the_owner_can_delete_during_an_automatic_suspension(self):
+        self.suspend(); self.assertEqual(self.b.owner(self.other.owner, "/owner/delete", "B")[0], 200); self.assertEqual(self.ping(self.a), 200)
+
+    def test_the_operator_takes_over(self):
+        self.suspend(); self.b.m.suspend_workspace(self.other.id); self.assertEqual(self.b.owner(self.other.owner, "/owner/agents/revoke", "muse")[0], 403)
+        self.b.m.suspend_workspace(self.other.id, why={"by": "x"}); self.assertEqual(self.b.m.list_workspaces()[1]["suspended_by"], "operator")
+
+    def test_both_kinds_after_a_restore(self):
+        m, saved = self.b.m, self.b.db + ".old"
+        def backup():
+            with contextlib.closing(sqlite3.connect(self.b.db)) as conn, contextlib.closing(sqlite3.connect(saved)) as copy: conn.backup(copy)
+        def restore():
+            with contextlib.closing(sqlite3.connect(saved)) as copy, contextlib.closing(sqlite3.connect(self.b.db)) as conn: copy.backup(conn)
+            self.assertIsNone(m.init_db()); return m.apply_journal()["applied"]
+        state = lambda ws=self.other.id: self.rows("SELECT suspended_by, suspended!='', lifted!='' FROM workspaces WHERE id=?", ws)[0]
+        backup(); self.suspend(); m.suspend_workspace(self.a.id, "legal-hold")
+        self.assertEqual(restore(), {"suspensions": 2}); self.assertEqual((state(), state(self.a.id)), (("automatic", 1, 0), ("hold", 1, 0)))
+        self.assertEqual(self.lift()[0], 409)  # the keys that led to it are known again
+        self.assertEqual(m.apply_journal()["applied"], {})
+        self.assertEqual(self.b.owner(self.other.owner, "/owner/agents/revoke", "muse")[0], 200); self.assertEqual(self.lift()[0], 200)
+        self.assertEqual(restore(), {"keys withdrawn": 1, "suspensions": 1}); self.assertEqual(state(), ("", 0, 1)); self.assertEqual(self.ping(self.key), 401)
+        self.key = self.other.agents["claude-code"]; self.suspend(); self.b.owner(self.other.owner, "/owner/agents/revoke", "claude-code")
+        restore(); self.assertEqual(state(), ("automatic", 1, 1)); self.assertEqual(self.lift()[0], 409)  # the owner lifted one already
+        m.unsuspend_workspace(self.other.id); m.suspend_workspace(self.a.id); restore(); self.assertEqual((state(), state(self.a.id)), (("", 0, 1), ("operator", 1, 0)))
+
     def test_forged_senders_count_the_same(self):
         for wait in (900, 3600): self.assertEqual(self.forge(11), [200] * 10 + [429]); self.time += wait
         self.forge(5); self.probe(5)
@@ -2554,7 +2636,8 @@ class BlockedKeys(BlockCase):
     def test_a_buggy_agent_is_never_suspended(self):
         self.b.m.BLOCK_MISSES = 40; miss = lambda n: [self.ask(self.key, "bridge_status", id=MISSING)[0] for _ in range(n)]
         for wait in (900, 3600, 3600, 3600): self.assertEqual(miss(41), [200] * 40 + [429]); self.assertEqual(self.wait(self.b.http("GET", "/mcp", self.key)), (429, wait)); self.time += wait
-        self.assertEqual((self.strikes(), self.told(0)), ([(self.other.id, "muse", 4)], []))
+        self.assertEqual(self.strikes(), [(self.other.id, "muse", 4)])
+        self.assertEqual({x[1] for x in self.told(3)}, {"A key of your bridge workspace is blocked"})
         self.probe(10); self.assertEqual(self.wait(self.b.http("GET", "/mcp", self.key)), (429, 900))  # nor does it bring that closer
         self.assertEqual(self.rows("SELECT name FROM workspaces WHERE suspended!=''"), [])
         self.assertEqual({e["kind"] for e in self.audit(self.other.agents["claude-code"], limit=100) if e["tool"] == "block-key"}, {"admin", "call"})
@@ -2579,7 +2662,7 @@ class BlockedKeys(BlockCase):
         self.assertEqual(self.strikes(), []); self.b.m.LIMITS.recent.clear()
         self.probe(10); new = self.b.owner(self.other.owner, "/owner/agents/replace", "muse")[1]["key"]
         self.assertEqual([self.b.http("POST", "/mcp", k, {"id": 1, "method": "ping"})[0] for k in (self.key, new)], [401, 200])
-        self.probe(10, new); self.assertEqual(self.wait(self.b.http("GET", "/mcp", new)), (429, 3600))  # a new key does not begin again
+        self.time += 900; self.probe(10, new); self.assertEqual(self.wait(self.b.http("GET", "/mcp", new)), (429, 3600))  # a new key does not begin again
 
     def test_all_keys_together(self):
         """Each stays below the limit for one."""
@@ -2645,7 +2728,7 @@ class BlockedKeys(BlockCase):
             self.time += 3600
         self.assertEqual(got.count(429) + got.count(403) + 30, len(got))
         self.assertEqual(self.rows("SELECT name FROM workspaces WHERE suspended!=''"), [("B",)])
-        self.assertEqual([x[:2] for x in self.told(1)], [("B@example.com", "Your bridge workspace was suspended")]); works()
+        self.assertEqual([x[:2] for x in self.told(3)][2:], [("B@example.com", "Your bridge workspace was suspended")]); works()
         self.assertEqual([x for x in self.strikes() if x[0] == self.a.id], [])
 
 
@@ -2722,12 +2805,48 @@ class Memory(Case):
 
     def test_large_answers_that_wait_are_limited(self):
         m, ping = self.b.m, {"id": 1, "method": "tools/list"}
-        m.BIG_ANSWER, m.MAX_ANSWERS = 1000, 30_000
+        m.SMALL_BODY, m.MAX_HELD = 1000, 30_000
         self.assertEqual(self.b.http("POST", "/mcp", self.a, ping)[0], 200)
-        with m.LIMITS.holding(29_000) as fits:
+        with m.LIMITS.holding("another", 29_000) as fits:
             self.assertTrue(fits); status, _, body = self.b.http("POST", "/mcp", self.a, ping)
             self.assertEqual(status, 503); self.assertIn(b"was carried out", body); self.send()
-        self.assertEqual((self.b.http("POST", "/mcp", self.a, ping)[0], m.LIMITS.answers, m.LIMITS.inflight), (200, 0, 0))
+        self.assertEqual((self.b.http("POST", "/mcp", self.a, ping)[0], m.LIMITS.answers, m.LIMITS.inflight, m.LIMITS.held), (200, {}, 0, 0))
+
+    def test_one_budget_for_everything(self):
+        """S4-02: bodies, answers, downloads and exports together."""
+        m, art = self.b.m, self.artifact(content_base64=b64(b"x" * 1000)); limits = m.LIMITS
+        for part in (m.MAX_INFLIGHT + m.MAX_WORKSPACE_ANSWERS, m.MAX_INFLIGHT + m.MAX_EXPORTS * m.EXPORT_HELD + 2 * m.MAX_RESPONSE): self.assertLessEqual(part, m.MAX_HELD)
+        with limits.holding("x", m.MAX_HELD - m.MAX_WORKSPACE_ANSWERS) as fits: self.assertFalse(fits)  # one workspace only gets its part
+        m.MAX_WORKSPACE_ANSWERS = m.MAX_HELD
+        with limits.holding("x", m.MAX_HELD - 50_000) as fits:
+            self.assertTrue(fits)
+            self.assertEqual(self.big(self.a), 503)
+            self.assertEqual(self.b.http("GET", f"/files/{art['id']}", self.a)[0], 503)
+            self.assertEqual(self.b.http("GET", "/owner/export", self.a.owner)[0], 503); self.send()
+        self.assertEqual((self.big(self.a), self.b.http("GET", f"/files/{art['id']}", self.a)[0], self.b.http("GET", "/owner/export", self.a.owner)[0]), (200, 200, 200))
+        self.idle(); self.assertEqual((limits.held, limits.inflight, limits.answers), (0, 0, {}))
+
+    def test_attachments_are_not_parsed_with_the_rest(self):
+        """S4-02: a long text that is not plain base64 is refused before it is decoded."""
+        m, key = self.b.m, self.b.m.who_is(self.a); real, seen = m.json.loads, []
+        ask = lambda value, more="": ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bridge_send_artifact","arguments":{"to":"muse","type":"file",'
+                                      '"title":"\U0001f600",%s"content_base64":"%s"}}}' % (more, value)).encode()
+        class Watched:
+            def __getattr__(self, name): return getattr(json, name)
+            def loads(self, given): seen.append(len(given)); return real(given)
+        m.json = Watched()
+        try:
+            for value, raw in (("A" * 800_000, 600_000), ("A" * 400_000 + "\\r\\n" + "\\/" * 200_000, 450_000)):
+                seen.clear(); out = real(m.handle_rpc(key, bytearray(ask(value)))[1])
+                self.assertEqual(real(out["result"]["content"][0]["text"])["artifact"]["bytes"], raw)
+                self.assertLess(sorted(seen)[-2 if "/" in value else -1], 1000)  # escapes are undone, apart from the rest
+            seen.clear()
+            for wrong in (ask("\U0001f600" + "A" * 900_000), ask("\\ud83d\\ude00" + "A" * 900_000), ask("A" * 900_000, '"content_base64":"' + "A" * 700_000 + '",'),
+                          b'{"id":1,"method":"ping","x":"' + b"A" * 900_000 + b'"}', b'{"id":1,"params":{"arguments":{"content_base64":"x\\"' + b"A" * 900_000 + b'"}}}',
+                          b'["' + b"A" * 900_000 + b'"]'):
+                code, body = m.handle_rpc(key, bytearray(wrong)); self.assertEqual((code, m.TOO_LONG in body.decode()), (400, True), wrong[:120])
+            self.assertLess(max(seen), 1000)
+        finally: m.json = json
 
     def test_bytes_per_day(self):
         """S3-11."""
@@ -2747,6 +2866,45 @@ class Memory(Case):
         size = self.rows("SELECT SUM(bytes+(file_bytes+4095)/4096*4096), COUNT(*) FROM artifacts WHERE workspace_id=?", self.a.id)[0]
         self.assertLessEqual(size[0], 60_000); self.assertEqual(size[1], len(os.listdir(os.path.join(self.b.files, self.a.id)))); self.assertEqual(size[1], 4)
         m.MAX_ARTIFACT_ROWS = 2; self.artifact(); self.assertEqual(self.rows("SELECT COUNT(*) FROM artifacts WHERE workspace_id=?", self.a.id), [(2,)])
+
+
+class Deploy(unittest.TestCase):
+    """S4-01, S4-02: what the files in deploy/ promise. nginx itself is not run here."""
+    def read(self, name):
+        with open(os.path.join(os.path.dirname(SERVER), "deploy", name), encoding="utf-8") as f: return "\n".join(x for x in f.read().splitlines() if not x.strip().startswith("#"))
+    def value(self, text, name, all_=False):
+        found = re.findall(rf"^\s*{name}\s+([^;]+);", text, re.M); return found if all_ else int(re.sub("k$", "000", found[0]))
+    def test_nginx(self):
+        conf = self.read("nginx.conf")
+        for listen in self.value(conf, "listen", True): self.assertRegex(listen, r"^(80|443 ssl)( default_server)?$")  # no IPv6, no HTTP/2
+        main = conf[conf.rindex("server {"):]; first = main.index("    location "); places = [x.split("{", 1) for x in main.split("\n    location ")[1:]]
+        self.assertEqual({p.split()[-1] for p, _ in places}, {"/admin", "/admin/", "/mcp", "/signup/confirm", "/signup", "/owner/export", "/"})
+        # What is not /mcp fits in memory, so no body is ever written to a file.
+        self.assertLess(self.value(main[:first], "client_max_body_size"), self.value(main[:first], "client_body_buffer_size"))
+        for place, inside in places:
+            most = re.search(r"client_max_body_size (\d+)", inside)
+            if place.split()[-1] == "/mcp":
+                self.assertIn("proxy_request_buffering off;", inside); self.assertLess(inside.index('if ($bridge_key = "")'), inside.index("proxy_pass")); self.assertEqual(int(most[1]), 12_000_000)
+            elif most: self.assertLess(int(most[1]), 16_000)
+        self.assertIn('if ($http_transfer_encoding)', main[:first])
+        for zone in ("bridge_conn_ip", "bridge_conn_all"): self.assertIn(zone, " ".join(self.value(main[:first], "limit_conn", True)))
+    def test_service(self):
+        unit = dict(x.split("=", 1) for x in self.read("bridge.service").splitlines() if "=" in x)
+        high, most = (int(unit[k].rstrip("M")) for k in ("MemoryHigh", "MemoryMax")); self.assertLess(high, most)
+        self.assertEqual((unit["StartLimitIntervalSec"], unit["Restart"]), ("0", "on-failure")); self.assertNotIn("StartLimitBurst", unit)
+        self.assertGreater(int(unit["RestartMaxDelaySec"]), int(unit["RestartSec"]))
+    def test_the_health_check_reports_restarts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (("systemctl", 'case "$*" in *NRestarts*) echo "$FAKE_N";; *ActiveEnter*) echo "$FAKE_AT";; esac'), ("curl", "echo '{\"ok\": true}'")):
+                with open(os.path.join(tmp, name), "w") as f: f.write("#!/bin/sh\n" + text + "\n")
+                os.chmod(os.path.join(tmp, name), 0o755)
+            for name in ("bridge.db", "journal", "bridge-daily-x.tar.gz", "uptime"):
+                with open(os.path.join(tmp, name), "w") as f: f.write("5000.10 1.00\n")
+            def run(n, at): return subprocess.run(["bash", os.path.join(os.path.dirname(SERVER), "deploy", "healthcheck.sh")], capture_output=True, text=True, env={
+                "PATH": tmp + ":" + os.environ["PATH"], "BRIDGE_DB": tmp + "/bridge.db", "BRIDGE_JOURNAL": tmp + "/journal", "BACKUP_DIR": tmp, "HEALTH_DISK_PERCENT": "101",
+                "HEALTH_UPTIME_FILE": tmp + "/uptime", "FAKE_N": n, "FAKE_AT": at})
+            self.assertEqual((run("0", "4900000000").returncode, run("3", "1000000000").returncode, run("", "").returncode), (0, 0, 0))
+            got = run("3", "4900000000"); self.assertEqual(got.returncode, 1); self.assertIn("restarted by itself, 3 times", got.stderr)
 
 
 class Proxy(Case):

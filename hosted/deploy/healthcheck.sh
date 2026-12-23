@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Local health check: service, health route, disk space, database size, the
-# journal of withdrawals and age of the newest backup. Silent when all is well. Otherwise one log line and
-# exit 1. It contacts nothing outside this machine; HEALTH_ALERT_COMMAND, if set
+# Local health check: service and its restarts, health route, disk space, database
+# size, the journal of withdrawals and age of the newest backup. Silent when all
+# is well. Otherwise one log line and exit 1. It contacts nothing outside this machine; HEALTH_ALERT_COMMAND, if set
 # to a program, is run with the message as its only argument.
 set -euo pipefail
 
@@ -13,11 +13,24 @@ SERVICE="${HEALTH_SERVICE:-bridge.service}"
 DISK_PERCENT="${HEALTH_DISK_PERCENT:-80}"
 DB_MAX_MB="${HEALTH_DB_MAX_MB:-5000}"
 BACKUP_MAX_HOURS="${HEALTH_BACKUP_MAX_HOURS:-26}"
+# A restart by itself is reported for this many minutes. Longer than the timer's five.
+RESTART_MINUTES="${HEALTH_RESTART_MINUTES:-11}"
+UPTIME_FILE="${HEALTH_UPTIME_FILE:-/proc/uptime}"
 ALERT="${HEALTH_ALERT_COMMAND:-}"
 
 problems=()
 
 systemctl is-active --quiet "$SERVICE" || problems+=("service is not active")
+
+# systemd starts the service again after a crash or when it was stopped for
+# memory, so that it is active says little. This finds a restart of the last minutes.
+restarts="$(systemctl show -p NRestarts --value "$SERVICE" 2>/dev/null)" || restarts=""
+since="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$SERVICE" 2>/dev/null)" || since=""
+up="$(cut -d. -f1 "$UPTIME_FILE" 2>/dev/null)" || up=""
+if [[ "$restarts" =~ ^[1-9][0-9]*$ && "$since" =~ ^[0-9]+$ && "$up" =~ ^[0-9]+$ ]] &&
+    [ $((up - since / 1000000)) -lt $((RESTART_MINUTES * 60)) ]; then
+    problems+=("service was restarted by itself, $restarts times since it was last started by hand, the last time in the last $RESTART_MINUTES minutes")
+fi
 
 answer="$(curl --silent --fail --max-time 10 --noproxy '*' "http://127.0.0.1:$PORT/health")" || answer=""
 case "$answer" in

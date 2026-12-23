@@ -2,8 +2,9 @@
 Description=Hosted agent bridge
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Never give up: with a limit here, a few crashes in a row would leave the service
+# off until somebody notices. It waits longer between the attempts instead, see below.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -14,7 +15,12 @@ EnvironmentFile=/etc/bridge/env
 # -E -s: ignore PYTHON* variables and per-user packages. -B: the code is read only.
 ExecStart=/usr/bin/python3 -E -s -B /opt/bridge/hosted/server.py
 Restart=on-failure
+# 5 seconds, then longer in 6 steps up to 5 minutes. systemd older than 254 does not
+# know the last two, says so in the log, and always waits 5 seconds. healthcheck.sh
+# reports a restart.
 RestartSec=5
+RestartSteps=6
+RestartMaxDelaySec=300
 
 # Data: the only places the server can write.
 # The journal of withdrawals has a folder of its own, so that putting back the
@@ -25,8 +31,11 @@ ReadWritePaths=/var/lib/bridge /var/lib/bridge-journal
 UMask=0077
 
 # Limits. The server serves 64 connections at once, each with a thread.
-# The memory limit is worked out in README-DEPLOY.md. The three settings make the C library give the
+# The memory limits are worked out in README-DEPLOY.md, not measured on Linux. Above
+# MemoryHigh the kernel slows the service down and takes memory back; at MemoryMax it
+# stops it, and systemd starts it again. The three settings make the C library give the
 # memory of a finished large request back to the system instead of keeping it.
+MemoryHigh=500M
 MemoryMax=700M
 Environment=MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072
 TasksMax=256
